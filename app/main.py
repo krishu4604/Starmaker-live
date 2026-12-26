@@ -1,12 +1,16 @@
 """FastAPI entrypoint for the StarMaker Go Live standalone studio."""
 import base64
 import binascii
+import hashlib
+import hmac
 import os
 import re
 import secrets
 import shutil
+import threading
 import uuid
-from typing import Optional
+from dataclasses import dataclass
+from typing import Dict, Optional
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response
@@ -100,6 +104,53 @@ class RtcTokenRequestModel(BaseModel):
     scenes: list[str] = Field(default_factory=lambda: ["join"])
 
 
+SESSION_COOKIE_NAME = "golive_sid"
+_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+@dataclass
+class WorkspaceContext:
+    """Per-browser isolated accounts & active broadcast state (media library remains shared)."""
+
+    workspace_id: str
+    store: SessionStore
+    manager: BroadcastManager
+
+
+def _load_or_create_secret(data_dir: str, explicit_secret: Optional[str] = None) -> bytes:
+    env_secret = (explicit_secret if explicit_secret is not None else os.environ.get("GOLIVE_SECRET_KEY", "")).strip()
+    if env_secret:
+        return env_secret.encode("utf-8")
+    os.makedirs(data_dir, exist_ok=True)
+    secret_path = os.path.join(data_dir, ".session_secret")
+    if os.path.isfile(secret_path):
+        with open(secret_path, "r", encoding="utf-8") as fh:
+            existing = fh.read().strip()
+        if existing:
+            return existing.encode("utf-8")
+    generated = secrets.token_hex(32)
+    with open(secret_path, "w", encoding="utf-8") as fh:
+        fh.write(generated)
+    return generated.encode("utf-8")
+
+
+def _sign_workspace_id(workspace_id: str, secret: bytes) -> str:
+    sig = hmac.new(secret, workspace_id.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+    return f"{workspace_id}.{sig}"
+
+
+def _verify_workspace_cookie(cookie_val: Optional[str], secret: bytes) -> Optional[str]:
+    if not cookie_val or "." not in cookie_val:
+        return None
+    wid, sig = cookie_val.split(".", 1)
+    if not _HEX32_RE.match(wid) or not _HEX32_RE.match(sig):
+        return None
+    expected = hmac.new(secret, wid.encode("ascii"), hashlib.sha256).hexdigest()[:32]
+    if secrets.compare_digest(sig, expected):
+        return wid
+    return None
+
+
 def create_app(
     session_store: Optional[SessionStore] = None,
     live_client: Optional[LiveClient] = None,
@@ -107,19 +158,90 @@ def create_app(
     media_dir: Optional[str] = None,
     auth_user: Optional[str] = None,
     auth_pass: Optional[str] = None,
+    data_dir: Optional[str] = None,
+    secret_key: Optional[str] = None,
+    live_client_factory=None,
 ) -> FastAPI:
     """Create and configure the standalone Go Live FastAPI application."""
-    store = session_store or SessionStore(os.path.join(DATA_DIR, "sessions.json"))
-    client = live_client or LiveClient()
-    manager = broadcast_manager or BroadcastManager(live_client=client)
-    resolved_media_dir = os.path.abspath(media_dir or DEFAULT_MEDIA_DIR)
+    resolved_data_dir = os.path.abspath(data_dir or DATA_DIR)
+    os.makedirs(resolved_data_dir, exist_ok=True)
+    resolved_media_dir = os.path.abspath(media_dir or (os.path.join(resolved_data_dir, "media") if data_dir else DEFAULT_MEDIA_DIR))
     os.makedirs(resolved_media_dir, exist_ok=True)
 
+    client = live_client or LiveClient()
+    # Single-tenant mode is preserved only when callers explicitly inject store/manager (e.g. unit tests).
+    multi_user = session_store is None and broadcast_manager is None
+    secret_bytes = _load_or_create_secret(resolved_data_dir, explicit_secret=secret_key)
+
     app = FastAPI(title="StarMaker Go Live Studio", version="1.0.0")
-    app.state.store = store
     app.state.live_client = client
-    app.state.manager = manager
+    app.state.data_dir = resolved_data_dir
     app.state.media_dir = resolved_media_dir
+    app.state.multi_user = multi_user
+
+    workspaces: Dict[str, WorkspaceContext] = {}
+    workspaces_lock = threading.Lock()
+    workspaces_root = os.path.abspath(os.path.join(resolved_data_dir, "workspaces"))
+
+    if not multi_user:
+        single_store = session_store or SessionStore(os.path.join(resolved_data_dir, "sessions.json"))
+        single_manager = broadcast_manager or BroadcastManager(live_client=client)
+        single_ctx = WorkspaceContext("default", single_store, single_manager)
+        app.state.store = single_store
+        app.state.manager = single_manager
+    else:
+        single_ctx = None
+        app.state.store = None
+        app.state.manager = None
+
+    def _get_workspace_for_id(wid: str) -> WorkspaceContext:
+        if single_ctx is not None:
+            return single_ctx
+        with workspaces_lock:
+            ctx = workspaces.get(wid)
+            if ctx is None:
+                ws_dir = os.path.join(workspaces_root, wid)
+                os.makedirs(ws_dir, exist_ok=True)
+                ws_client = live_client_factory() if live_client_factory else client
+                ctx = WorkspaceContext(
+                    workspace_id=wid,
+                    store=SessionStore(os.path.join(ws_dir, "sessions.json")),
+                    manager=BroadcastManager(live_client=ws_client),
+                )
+                workspaces[wid] = ctx
+            return ctx
+
+    def _ctx(request: Request) -> WorkspaceContext:
+        if single_ctx is not None:
+            return single_ctx
+        wid = getattr(request.state, "workspace_id", None)
+        if not wid:
+            wid = _verify_workspace_cookie(request.cookies.get(SESSION_COOKIE_NAME), secret_bytes) or uuid.uuid4().hex
+            request.state.workspace_id = wid
+        return _get_workspace_for_id(wid)
+
+    # Register workspace cookie middleware BEFORE basic auth so basic auth runs first.
+    if multi_user:
+        @app.middleware("http")
+        async def _workspace_session_middleware(request: Request, call_next):
+            path = request.url.path
+            if path == "/health" or path.startswith("/static"):
+                return await call_next(request)
+            wid = _verify_workspace_cookie(request.cookies.get(SESSION_COOKIE_NAME), secret_bytes)
+            needs_cookie = wid is None
+            if wid is None:
+                wid = uuid.uuid4().hex
+            request.state.workspace_id = wid
+            response = await call_next(request)
+            if needs_cookie:
+                response.set_cookie(
+                    key=SESSION_COOKIE_NAME,
+                    value=_sign_workspace_id(wid, secret_bytes),
+                    max_age=365 * 24 * 3600,
+                    httponly=True,
+                    samesite="lax",
+                )
+            return response
 
     basic_user = (os.environ.get("GOLIVE_AUTH_USER", "") if auth_user is None else auth_user).strip()
     basic_pass = os.environ.get("GOLIVE_AUTH_PASS", "") if auth_pass is None else auth_pass
@@ -152,10 +274,18 @@ def create_app(
 
     @app.get("/health")
     def health():
+        if single_ctx is not None:
+            live_state = single_ctx.manager.status().get("state", "idle")
+            active = 1 if live_state == "live" else 0
+        else:
+            with workspaces_lock:
+                active = sum(1 for ctx in workspaces.values() if ctx.manager.status().get("state") == "live")
+            live_state = "live" if active else "idle"
         return {
             "status": "ok",
             "ffmpeg_available": bool(shutil.which("ffmpeg")),
-            "live_state": manager.status().get("state", "idle"),
+            "live_state": live_state,
+            "active_broadcasts": active,
         }
 
     @app.get("/")
@@ -173,11 +303,12 @@ def create_app(
         }
 
     @app.get("/api/accounts")
-    def list_accounts():
-        return {"accounts": store.list_public()}
+    def list_accounts(request: Request):
+        return {"accounts": _ctx(request).store.list_public()}
 
     @app.post("/api/accounts/login")
-    def account_login(body: LoginRequest):
+    def account_login(request: Request, body: LoginRequest):
+        ctx = _ctx(request)
         try:
             mode = (body.mode or "email").strip().lower()
             if mode == "token":
@@ -193,7 +324,7 @@ def create_app(
                 )
             else:
                 acc = login_with_email(body.email, body.password)
-            store.upsert(acc)
+            ctx.store.upsert(acc)
             return {"success": True, "account": sanitize_account(acc)}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -201,24 +332,25 @@ def create_app(
             raise HTTPException(status_code=502, detail=f"Login failed: {exc}") from exc
 
     @app.delete("/api/accounts/{uid}")
-    def delete_account(uid: str):
-        deleted = store.delete(uid)
+    def delete_account(request: Request, uid: str):
+        deleted = _ctx(request).store.delete(uid)
         if not deleted:
             raise HTTPException(status_code=404, detail="Account not found")
         return {"deleted": True, "uid": uid}
 
-    def _require_account(uid: str):
-        acc = store.get(uid)
+    def _require_account(ctx: WorkspaceContext, uid: str):
+        acc = ctx.store.get(uid)
         if not acc:
             raise HTTPException(status_code=404, detail=f"Account {uid} is not logged in")
         return acc
 
     @app.post("/api/live/pre")
-    def live_prepare(body: PrepareRequest):
-        acc = _require_account(body.uid)
+    def live_prepare(request: Request, body: PrepareRequest):
+        ctx = _ctx(request)
+        acc = _require_account(ctx, body.uid)
         try:
             get_flavor(body.flavor)
-            pre = manager.prepare(
+            pre = ctx.manager.prepare(
                 account=acc,
                 flavor_key=body.flavor,
                 live_name=body.live_name,
@@ -232,28 +364,31 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/live/sdk-conf")
-    def live_sdk_conf(uid: str, flavor: str = "org"):
-        acc = _require_account(uid)
+    def live_sdk_conf(request: Request, uid: str, flavor: str = "org"):
+        ctx = _ctx(request)
+        acc = _require_account(ctx, uid)
         try:
-            conf = client.get_sdk_conf(acc, flavor)
+            conf = ctx.manager.live_client.get_sdk_conf(acc, flavor)
             return {"success": True, "flavor": flavor, "config": conf}
         except (LiveApiError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/live/rtc-token")
-    def live_rtc_token(body: RtcTokenRequestModel):
-        acc = _require_account(body.uid)
+    def live_rtc_token(request: Request, body: RtcTokenRequestModel):
+        ctx = _ctx(request)
+        acc = _require_account(ctx, body.uid)
         try:
-            tokens = client.get_rtc_tokens(acc, body.flavor, body.room_id, body.scenes)
+            tokens = ctx.manager.live_client.get_rtc_tokens(acc, body.flavor, body.room_id, body.scenes)
             return {"success": True, "tokens": tokens}
         except (LiveApiError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/live/start")
-    def live_start(body: StartLiveRequest):
-        acc = _require_account(body.uid)
+    def live_start(request: Request, body: StartLiveRequest):
+        ctx = _ctx(request)
+        acc = _require_account(ctx, body.uid)
         try:
-            status = manager.start(
+            status = ctx.manager.start(
                 account=acc,
                 flavor_key=body.flavor,
                 title=body.title,
@@ -278,32 +413,33 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/live/alive")
-    def live_alive():
+    def live_alive(request: Request):
         try:
-            return manager.ping_alive()
+            return _ctx(request).manager.ping_alive()
         except (LiveApiError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/live/stop")
-    def live_stop(body: StopLiveRequest):
-        return manager.stop(is_send_msg=body.is_send_msg)
+    def live_stop(request: Request, body: StopLiveRequest):
+        return _ctx(request).manager.stop(is_send_msg=body.is_send_msg)
 
     @app.post("/api/live/chat")
-    def live_chat(body: ChatRequest):
+    def live_chat(request: Request, body: ChatRequest):
         try:
-            return manager.send_chat(body.text)
+            return _ctx(request).manager.send_chat(body.text)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/live/status")
-    def live_status():
-        return manager.status()
+    def live_status(request: Request):
+        return _ctx(request).manager.status()
 
     @app.get("/api/live/verify")
-    def live_verify(uid: str, flavor: str = "org", target_uid: Optional[int] = None):
-        acc = _require_account(uid)
+    def live_verify(request: Request, uid: str, flavor: str = "org", target_uid: Optional[int] = None):
+        ctx = _ctx(request)
+        acc = _require_account(ctx, uid)
         try:
-            return {"success": True, "live": client.get_live_status(acc, flavor, user_id=target_uid)}
+            return {"success": True, "live": ctx.manager.live_client.get_live_status(acc, flavor, user_id=target_uid)}
         except (LiveApiError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

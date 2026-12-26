@@ -336,3 +336,63 @@ def test_health_and_optional_basic_auth(tmp_path):
     assert tc.get("/api/flavors", auth=("admin", "wrong")).status_code == 401
     assert tc.get("/api/flavors", auth=("admin", "s3cr3t")).status_code == 200
     assert tc.get("/", auth=("admin", "s3cr3t")).status_code == 200
+
+
+def test_multi_user_accounts_isolated_media_shared(tmp_path, monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: "ffmpeg")
+    client = StubLiveClient()
+    api_app = create_app(data_dir=str(tmp_path), live_client=client)
+
+    tc_a = TestClient(api_app)
+    tc_b = TestClient(api_app)
+
+    # First visit assigns distinct signed workspace cookies.
+    res_home_a = tc_a.get("/")
+    res_home_b = tc_b.get("/")
+    assert res_home_a.status_code == 200
+    assert res_home_b.status_code == 200
+    assert "golive_sid" in tc_a.cookies
+    assert "golive_sid" in tc_b.cookies
+    assert tc_a.cookies.get("golive_sid") != tc_b.cookies.get("golive_sid")
+
+    # User A logs in, uploads a shared gallery video, and goes live.
+    assert (
+        tc_a.post(
+            "/api/accounts/login",
+            json={"mode": "token", "uid": 111111, "oauth_token": "tokA", "oauth_token_secret": "secA", "nickname": "UserA"},
+        ).status_code
+        == 200
+    )
+    up_res = tc_a.post("/api/media/upload", files={"file": ("shared_clip.mp4", b"ftypmp42", "video/mp4")})
+    assert up_res.status_code == 200
+    start_a = tc_a.post(
+        "/api/live/start",
+        json={"uid": "111111", "flavor": "org", "title": "A Show", "media_mode": "none", "connect_gateway": False},
+    )
+    assert start_a.status_code == 200
+    assert start_a.json()["status"]["state"] == "live"
+
+    # User B does NOT see User A's account or User A's live status, and cannot use User A's UID.
+    assert tc_b.get("/api/accounts").json()["accounts"] == []
+    assert tc_b.get("/api/live/status").json()["state"] == "idle"
+    assert tc_b.post("/api/live/pre", json={"uid": "111111", "flavor": "org"}).status_code == 404
+
+    # User B DOES see the shared gallery video uploaded by User A.
+    b_files = tc_b.get("/api/media/files").json()["files"]
+    assert len(b_files) == 1
+    assert b_files[0]["name"].startswith("shared_clip")
+
+    # User B logs into their own account without seeing User A's account.
+    assert (
+        tc_b.post(
+            "/api/accounts/login",
+            json={"mode": "token", "uid": 222222, "oauth_token": "tokB", "oauth_token_secret": "secB", "nickname": "UserB"},
+        ).status_code
+        == 200
+    )
+    assert [a["uid"] for a in tc_a.get("/api/accounts").json()["accounts"]] == ["111111"]
+    assert [a["uid"] for a in tc_b.get("/api/accounts").json()["accounts"]] == ["222222"]
+
+    # Clean up A's broadcast without affecting B.
+    assert tc_a.post("/api/live/stop", json={"is_send_msg": False}).json()["stopped"] is True
+    assert tc_a.get("/api/live/status").json()["state"] == "idle"

@@ -6,5 +6,7 @@ venv/
 .env
 data/sessions.json
 data/accounts.json
+data/.session_secret
+data/workspaces/
 data/media/*
 !data/media/.gitkeep
