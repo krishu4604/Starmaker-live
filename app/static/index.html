@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>StarMaker Go Live Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand-wrap">
+        <h1>StarMaker Go Live Studio</h1>
+        <p class="subtitle">Multi-flavor broadcaster console for StarMaker Org, Lite &amp; Suaraku</p>
+      </div>
+      <div class="status-pill" id="liveBadge">IDLE</div>
+    </header>
+
+    <nav class="mobile-nav" aria-label="Section jump">
+      <a href="#sec-account">1. Account</a>
+      <a href="#sec-setup">2. Broadcast</a>
+      <a href="#sec-monitor">3. Monitor &amp; Chat</a>
+    </nav>
+
+    <div id="toast" class="toast hidden"></div>
+
+    <main class="grid">
+      <!-- Left Column: Account + Flavor -->
+      <section class="panel" id="sec-account">
+        <h2>1. Account Sign-In</h2>
+        <div class="tabs">
+          <button type="button" class="tab active" data-auth-tab="email">Email Login</button>
+          <button type="button" class="tab" data-auth-tab="token">OAuth Token Login</button>
+        </div>
+
+        <form id="emailLoginForm" class="stack">
+          <label>Email
+            <input type="email" id="loginEmail" placeholder="account@gmail.com" required />
+          </label>
+          <label>Password
+            <input type="password" id="loginPassword" placeholder="Account password" required />
+          </label>
+          <button type="submit" class="btn primary">Sign In &amp; Save Session</button>
+        </form>
+
+        <form id="tokenLoginForm" class="stack hidden">
+          <label>UID
+            <input type="number" id="tokenUid" placeholder="7318349400405164" required />
+          </label>
+          <label>OAuth Token
+            <input type="text" id="tokenKey" placeholder="oauth_token" required />
+          </label>
+          <label>OAuth Token Secret
+            <input type="password" id="tokenSecret" placeholder="oauth_token_secret" required />
+          </label>
+          <label>Nickname (optional)
+            <input type="text" id="tokenNick" placeholder="Display name" />
+          </label>
+          <button type="submit" class="btn primary">Save Token Session</button>
+        </form>
+
+        <div class="divider"></div>
+        <div class="row-between">
+          <h3>Saved Accounts</h3>
+          <button type="button" class="btn ghost small" id="refreshAccountsBtn">Refresh</button>
+        </div>
+        <div id="accountsList" class="accounts-list"></div>
+
+        <div class="divider"></div>
+        <h2>2. Select App Flavor</h2>
+        <div id="flavorCards" class="flavor-grid"></div>
+        <p id="flavorNotes" class="hint"></p>
+      </section>
+
+      <!-- Middle Column: Prepare & Start Broadcast -->
+      <section class="panel" id="sec-setup">
+        <div class="row-between">
+          <h2>3. Broadcast Setup</h2>
+          <button type="button" class="btn secondary small" id="prepareBtn">Prepare (live/pre)</button>
+        </div>
+
+        <div class="meta-bar" id="preparedMeta">
+          <span><strong>live_id:</strong> <code id="metaLiveId">-</code></span>
+          <span><strong>room_id:</strong> <code id="metaRoomId">-</code></span>
+          <span><strong>stream_type:</strong> <code id="metaStreamType">-</code></span>
+        </div>
+
+        <div class="stack">
+          <label>Broadcast Title
+            <input type="text" id="liveTitle" placeholder="Leave blank or enter room title" />
+          </label>
+
+          <div class="two-col">
+            <label>Category
+              <select id="liveCategory">
+                <option value="1">Singer (1)</option>
+                <option value="2">Chat (2)</option>
+                <option value="3">Talent (3)</option>
+              </select>
+            </label>
+            <label>City
+              <input type="text" id="liveCity" value="Mumbai" />
+            </label>
+          </div>
+
+          <div class="two-col" id="modernOptions">
+            <label>Channel Type
+              <select id="channelType">
+                <option value="0">Solo (0)</option>
+                <option value="1">Multi Guest (1)</option>
+              </select>
+            </label>
+            <label>BG Mix Mode
+              <select id="bgMixMode">
+                <option value="0">Default (0)</option>
+                <option value="1">Mix Mode (1)</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="checkbox-row">
+            <label class="inline-check" id="informFansWrap">
+              <input type="checkbox" id="informFans" />
+              <span>Notify followers (`is_inform_fans`)</span>
+            </label>
+            <label class="inline-check">
+              <input type="checkbox" id="connectGateway" checked />
+              <span>Connect room chat gateway (`sg-front`)</span>
+            </label>
+          </div>
+
+          <div class="divider"></div>
+          <h3>Media Stream Source (RTMP / FFmpeg)</h3>
+          <p class="hint" id="mediaHint">Suaraku (`sm_id`) returns an RTMP `push_url` for FFmpeg video/audio streaming. Org &amp; Lite use RTC tokens.</p>
+
+          <label>Media Mode
+            <select id="mediaMode">
+              <option value="media_file" selected>Play Video from Gallery / Computer (RTMP)</option>
+              <option value="image_audio">Cover Image + Audio File (RTMP)</option>
+              <option value="test_card">FFmpeg Animated Test Card + Audio (RTMP)</option>
+              <option value="stream_url">FFmpeg Relay Stream URL (RTMP)</option>
+              <option value="none">Control-Plane Only (no FFmpeg push)</option>
+            </select>
+          </label>
+
+          <div id="galleryPickerBox" class="gallery-box">
+            <div class="row-between">
+              <span class="hint"><strong>Gallery / Local Media</strong> (loops continuously while live)</span>
+              <span id="uploadStatus" class="hint"></span>
+            </div>
+            <div class="copy-row">
+              <input type="file" id="galleryFileInput" accept="video/*,image/*,audio/*,.mp4,.mov,.mkv,.webm,.avi,.mp3,.m4a,.jpg,.png" />
+            </div>
+            <div class="copy-row">
+              <select id="savedMediaSelect">
+                <option value="">-- Select previously uploaded gallery file --</option>
+              </select>
+              <button type="button" class="btn ghost small" id="deleteMediaBtn">Delete</button>
+            </div>
+            <video id="mediaPreview" class="media-preview hidden" controls muted playsinline></video>
+          </div>
+
+          <label id="sourcePathWrap">Source File / Image / Stream URL
+            <input type="text" id="sourcePath" placeholder="Choose file above or paste C:\path\to\video.mp4" />
+          </label>
+
+          <label id="audioPathWrap" class="hidden">Optional Audio File (for Image + Audio)
+            <input type="text" id="audioPath" placeholder="C:\path\to\audio.mp3 (blank = silent audio)" />
+          </label>
+
+          <label id="kaxPlayUrlWrap" class="hidden">Optional Kax Play URL Override (advanced)
+            <input type="text" id="kaxPlayUrl" placeholder="Blank = auto-use StarMaker me:// CDN relay" />
+          </label>
+
+          <div class="actions-row">
+            <button type="button" class="btn go" id="goLiveBtn">Go Live</button>
+            <button type="button" class="btn secondary" id="aliveBtn" disabled>Ping Alive</button>
+            <button type="button" class="btn danger" id="stopLiveBtn" disabled>Stop Live</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column: Monitor, RTMP & Room Chat -->
+      <section class="panel panel-monitor" id="sec-monitor">
+        <h2>4. Live Monitor &amp; Room Chat</h2>
+        <div class="stats-grid">
+          <div class="stat-box">
+            <span class="stat-label">State</span>
+            <strong id="statState">idle</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Uptime</span>
+            <strong id="statUptime">0s</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Keepalives</span>
+            <strong id="statKeepalive">0</strong>
+          </div>
+          <div class="stat-box">
+            <span class="stat-label">Viewers</span>
+            <strong id="statViewers">0</strong>
+          </div>
+        </div>
+
+        <label>RTMP Push URL
+          <div class="copy-row">
+            <input type="text" id="pushUrlDisplay" readonly placeholder="Populated when flavor returns RTMP push_url" />
+            <button type="button" class="btn ghost small" id="copyPushBtn">Copy</button>
+          </div>
+        </label>
+
+        <label>Viewer Stream Info (creatorPeerInfo)
+          <div class="copy-row">
+            <input type="text" id="creatorPeerDisplay" readonly placeholder="Populated with me://... when Kax relay is active" />
+            <button type="button" class="btn ghost small" id="copyPeerBtn">Copy</button>
+          </div>
+        </label>
+
+        <h3>Room Chat &amp; Events (<span id="gwStatus">disconnected</span>)</h3>
+        <div id="chatFeed" class="feed-box"></div>
+        <form id="chatForm" class="copy-row">
+          <input type="text" id="chatInput" placeholder="Send message to live room..." />
+          <button type="submit" class="btn primary small">Send</button>
+        </form>
+
+        <h3>FFmpeg Streamer Logs (<span id="ffmpegStatus">stopped</span>)</h3>
+        <pre id="ffmpegLogs" class="log-box"></pre>
+      </section>
+    </main>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

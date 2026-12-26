@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: starmaker-golive
+    runtime: docker
+    plan: starter
+    healthCheckPath: /health
+    envVars:
+      - key: GOLIVE_DATA_DIR
+        value: /app/data
+      - key: GOLIVE_AUTH_USER
+        value: admin
+      - key: GOLIVE_AUTH_PASS
+        generateValue: true
+    disk:
+      name: golive-data
+      mountPath: /app/data
+      sizeGB: 5

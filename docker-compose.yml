@@ -1,0 +1,15 @@
+services:
+  starmaker-golive:
+    build: .
+    container_name: starmaker-golive
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      PORT: 8080
+      GOLIVE_HOST: 0.0.0.0
+      GOLIVE_DATA_DIR: /app/data
+      GOLIVE_AUTH_USER: ${GOLIVE_AUTH_USER:-}
+      GOLIVE_AUTH_PASS: ${GOLIVE_AUTH_PASS:-}
+    volumes:
+      - ./data:/app/data
