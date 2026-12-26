@@ -533,7 +533,7 @@ class BroadcastManager:
                         room_type=1,
                     )
                 except Exception as exc:
-                    self._gateway._add_event("status", text=f"Gateway connect warning: {exc}")
+                    self._gateway.error = str(exc)
 
             return self.status()
 

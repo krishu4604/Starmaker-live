@@ -236,7 +236,9 @@ async function pollStatus() {
     document.getElementById("stopLiveBtn").disabled = !isLive;
 
     const feed = document.getElementById("chatFeed");
-    const events = (st.gateway && st.gateway.events) || [];
+    const events = ((st.gateway && st.gateway.events) || []).filter(
+      (e) => e && (e.kind === "chat" || e.kind === "join")
+    );
     feed.innerHTML = "";
     for (const e of events) {
       const line = document.createElement("div");

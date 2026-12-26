@@ -330,7 +330,6 @@ class LiveGatewayClient:
             self.state = "joined"
             self.error = ""
             self._stop_gw = asyncio.Event()
-            self._add_event("status", text=f"Connected to LIVE gateway ({host}:{port}, live_id {target_id}, roomType={room_type}).")
             ready.set()
 
             while self.state == "joined" and not self._stop_gw.is_set():
