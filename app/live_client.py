@@ -1,5 +1,6 @@
 """StarMaker Live Broadcast HTTP client across Org (sm), Lite (tvp), and Suaraku (sm_id)."""
 import json
+import re
 import secrets
 import time
 import urllib.parse
@@ -9,6 +10,51 @@ import requests
 
 from .auth import clean_unicode, sign_oauth_request
 from .flavors import FlavorSpec, get_flavor
+
+_NUMERIC_ID_RE = re.compile(r"^[1-9][0-9]{0,18}$")
+
+
+def extract_creator_peer_info(stream_info: Any) -> str:
+    """Extract the first non-empty creatorPeerInfo string from stream_info entries."""
+    if not isinstance(stream_info, list):
+        return ""
+    for entry in stream_info:
+        if not isinstance(entry, dict):
+            continue
+        raw_info = entry.get("info")
+        if not raw_info:
+            continue
+        try:
+            parsed = json.loads(raw_info) if isinstance(raw_info, str) else raw_info
+        except Exception:
+            continue
+        if isinstance(parsed, dict):
+            peer = str(parsed.get("creatorPeerInfo") or "").strip()
+            if peer:
+                return peer
+    return ""
+
+
+def parse_live_share_link(share_link: str) -> Dict[str, str]:
+    """Strictly parse a StarMaker live share URL and return its live_id, uid, and/or user_sid."""
+    clean = str(share_link or "").strip()
+    parsed = urllib.parse.urlparse(clean)
+    if (
+        parsed.scheme.lower() != "https"
+        or parsed.netloc.lower() != "m.starmakerstudios.com"
+        or parsed.path not in ("/live/share", "/a-vue3/live-share")
+        or not parsed.query
+    ):
+        raise ValueError("Paste B's full https://m.starmakerstudios.com live share link.")
+    out: Dict[str, str] = {}
+    for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False):
+        if k in ("liveid", "uid", "user_sid"):
+            if not _NUMERIC_ID_RE.match(v):
+                raise ValueError(f"Invalid numeric field '{k}' in share link.")
+            out[k] = v
+    if "liveid" not in out or ("uid" not in out and "user_sid" not in out):
+        raise ValueError("Share link must include liveid and uid/user_sid.")
+    return out
 
 
 class LiveApiError(RuntimeError):
@@ -276,3 +322,70 @@ class LiveClient:
         if spec.start_mode == "modern":
             body["rtc_type"] = rtc_type
         return self._signed_request(account, spec, "POST", "live/stream/info", json_body=body)
+
+    def resolve_sid(self, sid: str) -> str:
+        """Resolve a public StarMaker SID into its internal numeric UID."""
+        clean_sid = str(sid or "").strip()
+        if not _NUMERIC_ID_RE.match(clean_sid):
+            raise ValueError("Enter a valid numeric SID.")
+        resp = self.http.get(
+            "https://pay.starmakerstudios.com/rapid/user",
+            params={"category": 6, "id": clean_sid, "_sx_ts": int(time.time() * 1000)},
+            headers={"Accept": "application/json", "Origin": "https://m.starmakerstudios.com"},
+            timeout=self.timeout,
+        )
+        if resp.status_code != 200:
+            raise LiveApiError(f"SID lookup returned HTTP {resp.status_code}", status_code=resp.status_code)
+        root = resp.json()
+        user = root.get("user") if isinstance(root, dict) else None
+        if not isinstance(user, dict) or str(user.get("category") or "") != "6":
+            raise LiveApiError("SID lookup returned unexpected account payload")
+        if str(user.get("id") or "") != clean_sid:
+            raise LiveApiError("Returned SID did not match lookup query")
+        uid_val = str(user.get("uid") or "")
+        if not _NUMERIC_ID_RE.match(uid_val):
+            raise LiveApiError("Resolved UID was missing or invalid")
+        return uid_val
+
+    def get_target_live_info(self, account: Dict[str, Any], flavor_key: str, target_uid: Any) -> Dict[str, Any]:
+        """Inspect another account's active live metadata via live/live/stream-info + live/live/{uid}."""
+        spec = get_flavor(flavor_key)
+        clean_uid = str(target_uid or "").strip()
+        if not _NUMERIC_ID_RE.match(clean_uid):
+            raise ValueError("Target UID must be numeric.")
+        si_raw = self._signed_request(account, spec, "GET", "live/live/stream-info", params={"user_id": clean_uid})
+        data = si_raw.get("data") if isinstance(si_raw.get("data"), dict) else {}
+        live_id = int(data.get("live_id") or 0)
+        if live_id <= 0:
+            raise LiveApiError("Target account is not currently live (no live_id).")
+        room_id = int(data.get("room_id") or 0)
+        stream_info = list(data.get("stream_info") or [])
+        addr_list: List[str] = []
+        nickname = ""
+        try:
+            lv_raw = self._signed_request(account, spec, "GET", f"live/live/{clean_uid}")
+            lv = ((lv_raw.get("data") or {}).get("live") or {}) if isinstance(lv_raw.get("data"), dict) else {}
+            if lv:
+                if not room_id:
+                    room_id = int(lv.get("room_id") or 0)
+                if not stream_info:
+                    stream_info = list(lv.get("stream_info") or [])
+                raw_addrs = lv.get("addr_list")
+                if isinstance(raw_addrs, list):
+                    addr_list = [str(a).strip() for a in raw_addrs if isinstance(a, str) and a.strip()]
+                creator = lv.get("creator") if isinstance(lv.get("creator"), dict) else {}
+                nickname = clean_unicode(creator.get("nickname") or "")
+        except Exception:
+            pass
+        peer_info = extract_creator_peer_info(stream_info)
+        return {
+            "target_uid": clean_uid,
+            "target_nickname": nickname,
+            "live_id": live_id,
+            "room_id": room_id,
+            "anchor_uid": str(data.get("anchor_uid") or data.get("creator_uid") or clean_uid),
+            "rtc_type": str(data.get("rtc_type") or ""),
+            "stream_info": stream_info,
+            "creator_peer_info": peer_info,
+            "addr_list": addr_list or ["sg-front.starmakerstudios.com:20000"],
+        }

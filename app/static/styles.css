@@ -310,6 +310,50 @@ input:focus, select:focus { outline: 1px solid var(--accent); border-color: var(
   background: #000;
 }
 
+.route-shell {
+  margin-top: 16px;
+}
+
+.lock-badge {
+  vertical-align: middle;
+  margin-left: 6px;
+  background: rgba(220, 38, 38, 0.2);
+  color: #fecaca;
+}
+.lock-badge.unlocked {
+  background: rgba(22, 163, 74, 0.22);
+  color: #86efac;
+}
+
+.route-gate-grid,
+.route-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.gate-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.gate-card h3,
+.gate-card h4 {
+  margin: 0;
+  color: #dbe6ff;
+}
+
+.owner-admin {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
 /* Tablet / medium desktop: 2 balanced columns + full-width monitor below */
 @media (max-width: 1180px) {
   .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -318,8 +362,8 @@ input:focus, select:focus { outline: 1px solid var(--accent); border-color: var(
 
 /* Small tablets & phones */
 @media (max-width: 768px) {
-  .mobile-nav { display: flex; }
-  .grid { grid-template-columns: 1fr; gap: 12px; }
+  .mobile-nav { display: flex; flex-wrap: wrap; }
+  .grid, .route-gate-grid, .route-grid { grid-template-columns: 1fr; gap: 12px; }
   .panel-monitor { grid-column: auto; }
   input, select { font-size: 16px; min-height: 44px; }
   input[type="file"] { font-size: 14px; }

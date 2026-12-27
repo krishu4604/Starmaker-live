@@ -23,8 +23,10 @@ Open `http://127.0.0.1:8080`.
 
 - `PORT` / `GOLIVE_PORT`: HTTP port (default `8080`).
 - `GOLIVE_HOST`: Bind host (`127.0.0.1` locally, `0.0.0.0` automatically in containers/PaaS).
-- `GOLIVE_DATA_DIR`: Directory for `sessions.json` and uploaded `media/` files (default `./data`).
+- `GOLIVE_DATA_DIR`: Directory for `sessions.json`, `route_acl.json`, and uploaded `media/` files (default `./data`).
 - `GOLIVE_AUTH_USER` & `GOLIVE_AUTH_PASS`: Optional HTTP Basic Auth protecting the UI and all `/api/*` routes (leaving `/health` open for platform checks). **Always set these before exposing to the public internet.**
+- `GOLIVE_OWNER_KEY`: Required Master Key (`>= 8` characters, e.g., a long random passphrase) to unlock **Live Route (`A → B`)** and the **Owner Permission Console**. Until set, Live Route stays strictly **LOCKED** for everyone (`503` on unlock).
+- `GOLIVE_SECRET_KEY`: Optional HMAC-SHA256 signing key for isolated workspace and Live Route permission cookies (auto-generated in `GOLIVE_DATA_DIR/.session_secret` if omitted).
 
 ---
 

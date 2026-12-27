@@ -19,7 +19,8 @@
     <nav class="mobile-nav" aria-label="Section jump">
       <a href="#sec-account">1. Account</a>
       <a href="#sec-setup">2. Broadcast</a>
-      <a href="#sec-monitor">3. Monitor &amp; Chat</a>
+      <a href="#sec-monitor">3. Monitor</a>
+      <a href="#sec-route">4. Live Route</a>
     </nav>
 
     <div id="toast" class="toast hidden"></div>
@@ -227,6 +228,190 @@
         <pre id="ffmpegLogs" class="log-box"></pre>
       </section>
     </main>
+
+    <!-- Protected Live Route (A -> B) Section -->
+    <section class="panel route-shell" id="sec-route">
+      <div class="row-between">
+        <div>
+          <h2>5. Live Route (A → B) <span class="badge lock-badge" id="routeLockBadge">LOCKED</span></h2>
+          <p class="hint">Streams Account A's video/audio into Target B's active live (instant in-room switch + re-join). Strictly owner-gated.</p>
+        </div>
+        <button type="button" class="btn ghost small hidden" id="routeLogoutBtn">Lock / Sign Out Route</button>
+      </div>
+
+      <!-- Locked Gate View (Default for everyone until explicitly permitted) -->
+      <div id="routeLockedView" class="route-gate-grid">
+        <div class="gate-card">
+          <h3>Permission Required</h3>
+          <p class="hint" id="routeLockReason">Your browser session is not authorized to use Live Route. Enter an Owner-issued Access Code or request approval.</p>
+          <p class="hint">Workspace ID: <code id="routeWorkspaceTag">-</code></p>
+
+          <form id="routeRedeemForm" class="stack">
+            <label>Owner Access Code
+              <input type="text" id="routeInviteCode" placeholder="SMR-..." autocomplete="off" required />
+            </label>
+            <button type="submit" class="btn primary">Unlock with Access Code</button>
+          </form>
+
+          <div class="divider"></div>
+          <form id="routeRequestForm" class="stack">
+            <label>Or Request Owner Permission
+              <input type="text" id="routeRequestNote" maxlength="120" placeholder="Your name / reason for access" />
+            </label>
+            <div class="copy-row">
+              <button type="submit" class="btn secondary">Request Permission</button>
+              <button type="button" class="btn ghost small" id="routeRefreshAuthBtn">Check Approval</button>
+            </div>
+            <p class="hint" id="routeRequestStatusText"></p>
+          </form>
+        </div>
+
+        <div class="gate-card">
+          <h3>Owner Master Unlock</h3>
+          <p class="hint" id="routeOwnerHint">Only the server owner with <code>GOLIVE_OWNER_KEY</code> can unlock directly or issue passes.</p>
+          <form id="routeOwnerForm" class="stack">
+            <label>Owner Master Key
+              <input type="password" id="routeOwnerKeyInput" placeholder="Enter GOLIVE_OWNER_KEY" autocomplete="current-password" required />
+            </label>
+            <button type="submit" class="btn go">Unlock Owner Console</button>
+          </form>
+        </div>
+      </div>
+
+      <!-- Unlocked Live Route Workspace -->
+      <div id="routeUnlockedView" class="hidden stack">
+        <div class="meta-bar">
+          <span><strong>Access Role:</strong> <code id="routeRoleDisplay">-</code></span>
+          <span><strong>Workspace:</strong> <code id="routeAuthWsTag">-</code></span>
+          <span><strong>Target Scope:</strong> <code id="routeScopeDisplay">All</code></span>
+          <span><strong>Expires:</strong> <code id="routeExpiryDisplay">-</code></span>
+        </div>
+
+        <div class="route-grid">
+          <div class="stack">
+            <h3>Route Target (Account B) &amp; Media</h3>
+            <p class="hint">Uses your currently selected Account A in Section 1 as the outgoing video/audio source.</p>
+
+            <label>Target B Live Share Link (optional)
+              <input type="text" id="routeShareLink" placeholder="https://m.starmakerstudios.com/live/share?..." />
+            </label>
+
+            <div class="two-col">
+              <label>Target B Public SID (optional)
+                <input type="number" id="routeTargetSid" placeholder="Public SID" />
+              </label>
+              <label>Target B Internal UID
+                <input type="number" id="routeTargetUid" placeholder="B Internal UID" />
+              </label>
+            </div>
+
+            <div class="two-col">
+              <label>Route Media Source
+                <select id="routeMediaMode">
+                  <option value="media_file" selected>Saved Gallery Video (Loop)</option>
+                  <option value="image_audio">Saved Cover Image + Audio</option>
+                  <option value="test_card">FFmpeg Animated Test Card</option>
+                  <option value="stream_url">External Stream URL</option>
+                </select>
+              </label>
+              <label>Pick Uploaded Gallery File
+                <select id="routeSavedMediaSelect">
+                  <option value="">-- Select uploaded gallery file --</option>
+                </select>
+              </label>
+            </div>
+
+            <label id="routeSourceWrap">Source File Path / Stream URL
+              <input type="text" id="routeSourcePath" placeholder="Select a gallery video above or paste URL" />
+            </label>
+            <label id="routeAudioWrap" class="hidden">Optional Audio File
+              <input type="text" id="routeAudioPath" placeholder="Optional audio path from gallery" />
+            </label>
+
+            <div class="actions-row">
+              <button type="button" class="btn secondary" id="routeVerifyBtn">Verify Target B</button>
+              <button type="button" class="btn go" id="routeStartBtn">Start Live Route</button>
+              <button type="button" class="btn danger" id="routeStopBtn" disabled>Stop &amp; Restore B</button>
+            </div>
+            <p class="hint" id="routeVerifyInfo"></p>
+          </div>
+
+          <div class="stack">
+            <h3>Active Route Telemetry</h3>
+            <div class="stats-grid">
+              <div class="stat-box">
+                <span class="stat-label">Route</span>
+                <strong id="routeStatState">idle</strong>
+              </div>
+              <div class="stat-box">
+                <span class="stat-label">Uptime</span>
+                <strong id="routeStatUptime">0s</strong>
+              </div>
+              <div class="stat-box">
+                <span class="stat-label">Keepalives</span>
+                <strong id="routeStatAlive">0</strong>
+              </div>
+              <div class="stat-box">
+                <span class="stat-label">Switch Mode</span>
+                <strong id="routeStatSwitch">-</strong>
+              </div>
+            </div>
+            <label>Active Source Stream (A me://)
+              <input type="text" id="routeMeUrlDisplay" readonly placeholder="Populated when Live Route starts" />
+            </label>
+            <pre id="routeFfmpegLogs" class="log-box"></pre>
+          </div>
+        </div>
+
+        <!-- Owner-only Permission Console -->
+        <div id="routeOwnerAdmin" class="hidden owner-admin">
+          <div class="divider"></div>
+          <div class="row-between">
+            <h3>Owner Permission Console</h3>
+            <button type="button" class="btn danger small" id="routeKillAllBtn">Emergency Kill &amp; Revoke All</button>
+          </div>
+
+          <div class="route-grid">
+            <div class="gate-card">
+              <h4>Generate Access Pass</h4>
+              <form id="routeCreateInviteForm" class="stack">
+                <div class="two-col">
+                  <label>Pass Label
+                    <input type="text" id="inviteLabel" placeholder="e.g. Friend Test" />
+                  </label>
+                  <label>Valid Minutes
+                    <input type="number" id="inviteTtl" value="60" min="1" max="10080" />
+                  </label>
+                </div>
+                <div class="two-col">
+                  <label>Max Redemptions
+                    <input type="number" id="inviteMaxUses" value="1" min="1" max="20" />
+                  </label>
+                  <label>Allowed Target UID(s) (optional)
+                    <input type="text" id="inviteAllowedTargets" placeholder="Blank = any live UID" />
+                  </label>
+                </div>
+                <button type="submit" class="btn primary small">Create One-Time Pass</button>
+              </form>
+              <div id="generatedInviteBox" class="copy-row hidden">
+                <input type="text" id="generatedInviteOutput" readonly />
+                <button type="button" class="btn ghost small" id="copyInviteBtn">Copy</button>
+              </div>
+            </div>
+
+            <div class="gate-card">
+              <div class="row-between">
+                <h4>Pending Approval Requests</h4>
+                <button type="button" class="btn ghost small" id="refreshAdminBtn">Refresh</button>
+              </div>
+              <div id="pendingRequestsList" class="accounts-list"></div>
+              <h4>Active Grants &amp; Active Routes</h4>
+              <div id="activeGrantsList" class="accounts-list"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
   <script src="/static/app.js"></script>
 </body>

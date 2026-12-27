@@ -3,14 +3,18 @@ import base64
 import binascii
 import hashlib
 import hmac
+import ipaddress
 import os
 import re
 import secrets
 import shutil
 import threading
+import time
+import urllib.parse
 import uuid
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, Response
@@ -20,6 +24,18 @@ from pydantic import BaseModel, Field
 from .auth import SessionStore, login_with_email, login_with_tokens, sanitize_account
 from .flavors import FLAVORS, get_flavor
 from .live_client import LiveApiError, LiveClient
+from .live_route import LiveRouteManager
+from .route_acl import (
+    BruteForceLimiter,
+    OWNER_KEY_MIN_LEN,
+    ROUTE_COOKIE_NAME,
+    RouteAccessStore,
+    normalize_target_list,
+    owner_key_fingerprint,
+    sign_route_cookie,
+    verify_route_cookie,
+    workspace_tag,
+)
 from .streamer import BroadcastManager
 
 
@@ -104,6 +120,48 @@ class RtcTokenRequestModel(BaseModel):
     scenes: list[str] = Field(default_factory=lambda: ["join"])
 
 
+class RouteOwnerAuthRequest(BaseModel):
+    owner_key: str
+
+
+class RouteRedeemRequest(BaseModel):
+    code: str
+
+
+class RouteAccessRequestCreate(BaseModel):
+    note: str = ""
+
+
+class RouteInviteCreateRequest(BaseModel):
+    label: str = ""
+    ttl_minutes: int = 60
+    max_uses: int = 1
+    allowed_targets: str = ""
+
+
+class RouteApproveRequest(BaseModel):
+    ttl_minutes: int = 60
+    allowed_targets: str = ""
+
+
+class RouteVerifyRequest(BaseModel):
+    uid: str
+    target_uid: str = ""
+    target_sid: str = ""
+    share_link: str = ""
+
+
+class RouteStartRequest(BaseModel):
+    uid: str
+    target_uid: str = ""
+    target_sid: str = ""
+    share_link: str = ""
+    media_mode: str = "media_file"
+    source_path: str = ""
+    audio_path: str = ""
+    custom_kax_url: str = ""
+
+
 SESSION_COOKIE_NAME = "golive_sid"
 _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 
@@ -115,6 +173,7 @@ class WorkspaceContext:
     workspace_id: str
     store: SessionStore
     manager: BroadcastManager
+    route_manager: LiveRouteManager
 
 
 def _load_or_create_secret(data_dir: str, explicit_secret: Optional[str] = None) -> bytes:
@@ -161,38 +220,66 @@ def create_app(
     data_dir: Optional[str] = None,
     secret_key: Optional[str] = None,
     live_client_factory=None,
+    owner_key: Optional[str] = None,
+    route_manager: Optional[LiveRouteManager] = None,
+    gateway_factory=None,
 ) -> FastAPI:
     """Create and configure the standalone Go Live FastAPI application."""
     resolved_data_dir = os.path.abspath(data_dir or DATA_DIR)
     os.makedirs(resolved_data_dir, exist_ok=True)
-    resolved_media_dir = os.path.abspath(media_dir or (os.path.join(resolved_data_dir, "media") if data_dir else DEFAULT_MEDIA_DIR))
+    resolved_media_dir = os.path.realpath(media_dir or (os.path.join(resolved_data_dir, "media") if data_dir else DEFAULT_MEDIA_DIR))
     os.makedirs(resolved_media_dir, exist_ok=True)
 
     client = live_client or LiveClient()
     # Single-tenant mode is preserved only when callers explicitly inject store/manager (e.g. unit tests).
     multi_user = session_store is None and broadcast_manager is None
     secret_bytes = _load_or_create_secret(resolved_data_dir, explicit_secret=secret_key)
-
-    app = FastAPI(title="StarMaker Go Live Studio", version="1.0.0")
-    app.state.live_client = client
-    app.state.data_dir = resolved_data_dir
-    app.state.media_dir = resolved_media_dir
-    app.state.multi_user = multi_user
+    raw_owner_key = (os.environ.get("GOLIVE_OWNER_KEY", "") if owner_key is None else owner_key).strip()
+    owner_configured = len(raw_owner_key) >= OWNER_KEY_MIN_LEN
+    expected_owner_fp = owner_key_fingerprint(secret_bytes, raw_owner_key) if owner_configured else ""
+    route_acl = RouteAccessStore(os.path.join(resolved_data_dir, "route_acl.json"))
+    route_limiter = BruteForceLimiter()
+    request_limiter = BruteForceLimiter(max_failures=3, window_sec=600, lockout_sec=300)
 
     workspaces: Dict[str, WorkspaceContext] = {}
     workspaces_lock = threading.Lock()
     workspaces_root = os.path.abspath(os.path.join(resolved_data_dir, "workspaces"))
+    single_ctx: Optional[WorkspaceContext] = None
+
+    @asynccontextmanager
+    async def _lifespan(fastapi_app: FastAPI):
+        try:
+            yield
+        finally:
+            if single_ctx is not None:
+                single_ctx.route_manager.stop(reason="Server shutting down")
+                single_ctx.manager.stop()
+            else:
+                with workspaces_lock:
+                    snapshot = list(workspaces.values())
+                for ctx_item in snapshot:
+                    ctx_item.route_manager.stop(reason="Server shutting down")
+                    ctx_item.manager.stop()
+
+    app = FastAPI(title="StarMaker Go Live Studio", version="1.0.0", lifespan=_lifespan)
+    app.state.live_client = client
+    app.state.data_dir = resolved_data_dir
+    app.state.media_dir = resolved_media_dir
+    app.state.multi_user = multi_user
+    app.state.route_acl = route_acl
 
     if not multi_user:
         single_store = session_store or SessionStore(os.path.join(resolved_data_dir, "sessions.json"))
         single_manager = broadcast_manager or BroadcastManager(live_client=client)
-        single_ctx = WorkspaceContext("default", single_store, single_manager)
+        single_route = route_manager or LiveRouteManager(live_client=client, gateway_factory=gateway_factory)
+        single_ctx = WorkspaceContext("default", single_store, single_manager, single_route)
         app.state.store = single_store
         app.state.manager = single_manager
+        app.state.route_manager = single_route
     else:
-        single_ctx = None
         app.state.store = None
         app.state.manager = None
+        app.state.route_manager = None
 
     def _get_workspace_for_id(wid: str) -> WorkspaceContext:
         if single_ctx is not None:
@@ -200,13 +287,23 @@ def create_app(
         with workspaces_lock:
             ctx = workspaces.get(wid)
             if ctx is None:
+                if len(workspaces) >= 500:
+                    idle_keys = [
+                        k
+                        for k, v in workspaces.items()
+                        if v.manager.state == "idle"
+                        and v.route_manager.state == "idle"
+                        and not v.store.list_public()
+                    ]
+                    for k in idle_keys[:100]:
+                        del workspaces[k]
                 ws_dir = os.path.join(workspaces_root, wid)
-                os.makedirs(ws_dir, exist_ok=True)
                 ws_client = live_client_factory() if live_client_factory else client
                 ctx = WorkspaceContext(
                     workspace_id=wid,
                     store=SessionStore(os.path.join(ws_dir, "sessions.json")),
                     manager=BroadcastManager(live_client=ws_client),
+                    route_manager=LiveRouteManager(live_client=ws_client, gateway_factory=gateway_factory),
                 )
                 workspaces[wid] = ctx
             return ctx
@@ -219,6 +316,10 @@ def create_app(
             wid = _verify_workspace_cookie(request.cookies.get(SESSION_COOKIE_NAME), secret_bytes) or uuid.uuid4().hex
             request.state.workspace_id = wid
         return _get_workspace_for_id(wid)
+
+    def _is_https(request: Request) -> bool:
+        proto = (request.headers.get("x-forwarded-proto") or "").split(",")[-1].strip().lower()
+        return proto == "https" or request.url.scheme.lower() == "https"
 
     # Register workspace cookie middleware BEFORE basic auth so basic auth runs first.
     if multi_user:
@@ -240,6 +341,7 @@ def create_app(
                     max_age=365 * 24 * 3600,
                     httponly=True,
                     samesite="lax",
+                    secure=_is_https(request),
                 )
             return response
 
@@ -442,6 +544,368 @@ def create_app(
             return {"success": True, "live": ctx.manager.live_client.get_live_status(acc, flavor, user_id=target_uid)}
         except (LiveApiError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def _client_ip(request: Request) -> str:
+        direct = request.client.host if request.client and request.client.host else ""
+        trust_proxy = False
+        if direct:
+            try:
+                ip_obj = ipaddress.ip_address(direct)
+                trust_proxy = ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved
+            except ValueError:
+                trust_proxy = False
+        if trust_proxy:
+            xff_parts = [p.strip() for p in (request.headers.get("x-forwarded-for") or "").split(",") if p.strip()]
+            if xff_parts:
+                # Use the rightmost IP appended by the reverse proxy edge (cannot be forged by client).
+                try:
+                    return str(ipaddress.ip_address(xff_parts[-1]))
+                except ValueError:
+                    pass
+        return direct or "local"
+
+    def _limiter_keys(request: Request, wid: str, scope: str) -> list[str]:
+        return [f"{scope}:ip:{_client_ip(request)}", f"{scope}:ws:{wid}"]
+
+    def _verify_same_origin(request: Request) -> None:
+        sec_fetch = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch == "cross-site":
+            raise HTTPException(status_code=403, detail="Cross-site Live Route request blocked.")
+        origin = (request.headers.get("origin") or "").strip()
+        if origin and origin.lower() != "null":
+            host = (request.headers.get("host") or "").strip().lower()
+            parsed_origin = urllib.parse.urlparse(origin)
+            if host and parsed_origin.netloc.lower() != host:
+                raise HTTPException(status_code=403, detail="Origin mismatch on Live Route request.")
+
+    def _resolve_route_grant(request: Request, ctx: WorkspaceContext) -> tuple[Optional[Dict[str, Any]], bool]:
+        cookie_val = request.cookies.get(ROUTE_COOKIE_NAME)
+        parsed = verify_route_cookie(cookie_val, secret_bytes, ctx.workspace_id)
+        if parsed:
+            grant = route_acl.get_active_grant(parsed["grant_id"], ctx.workspace_id, expected_owner_fp)
+            if grant:
+                return grant, False
+        approved = route_acl.find_active_grant_for_workspace(ctx.workspace_id, expected_owner_fp)
+        if approved:
+            return approved, True
+        return None, False
+
+    def _set_route_cookie(request: Request, response: Response, grant: Dict[str, Any]) -> None:
+        token = sign_route_cookie(
+            secret_bytes=secret_bytes,
+            grant_id=str(grant["grant_id"]),
+            workspace_id=str(grant["workspace_id"]),
+            role=str(grant["role"]),
+            expires_at=int(grant.get("expires_at") or 0),
+        )
+        exp = int(grant.get("expires_at") or 0)
+        max_age = max(60, exp - int(time.time())) if exp > 0 else 30 * 24 * 3600
+        response.set_cookie(
+            key=ROUTE_COOKIE_NAME,
+            value=token,
+            max_age=max_age,
+            httponly=True,
+            samesite="strict",
+            secure=_is_https(request),
+        )
+
+    def _require_route_grant(request: Request, ctx: WorkspaceContext, require_owner: bool = False) -> Dict[str, Any]:
+        if request.method.upper() != "GET":
+            _verify_same_origin(request)
+        grant, _ = _resolve_route_grant(request, ctx)
+        if not grant:
+            raise HTTPException(status_code=403, detail="Live Route permission required. Ask the owner for access.")
+        if require_owner and grant.get("role") != "owner":
+            raise HTTPException(status_code=403, detail="Owner authorization required.")
+        return grant
+
+    def _stop_workspace_route(wid: str, reason: str) -> None:
+        if single_ctx is not None:
+            if wid == single_ctx.workspace_id:
+                single_ctx.route_manager.stop(reason=reason)
+            return
+        with workspaces_lock:
+            ctx_item = workspaces.get(wid)
+        if ctx_item is not None:
+            ctx_item.route_manager.stop(reason=reason)
+
+    def _validate_route_media(
+        media_mode: str,
+        source_path: str,
+        audio_path: str,
+        custom_kax_url: str,
+        grant: Dict[str, Any],
+    ) -> tuple[str, str, str]:
+        mode = (media_mode or "media_file").strip().lower()
+        clean_src = str(source_path or "").strip()
+        clean_aud = str(audio_path or "").strip()
+        clean_custom = str(custom_kax_url or "").strip()
+        if clean_custom and grant.get("role") != "owner":
+            raise HTTPException(status_code=403, detail="Custom kax URL override is restricted to the Owner.")
+        if mode == "stream_url":
+            low = clean_src.lower()
+            if not (low.startswith("https://") or low.startswith("http://") or low.startswith("rtmp://") or low.startswith("rtmps://")):
+                raise HTTPException(status_code=400, detail="Stream URL must start with http://, https://, rtmp://, or rtmps://")
+            return clean_src, "", clean_custom
+        if mode in ("media_file", "image_audio") and grant.get("role") != "owner":
+            resolved_paths = []
+            for label, raw_p in (("source_path", clean_src), ("audio_path", clean_aud)):
+                if not raw_p:
+                    resolved_paths.append("")
+                    continue
+                candidate = os.path.realpath(raw_p if os.path.isabs(raw_p) else os.path.join(resolved_media_dir, os.path.basename(raw_p)))
+                try:
+                    common = os.path.commonpath([resolved_media_dir, candidate])
+                except ValueError:
+                    common = ""
+                if common != resolved_media_dir or not os.path.isfile(candidate):
+                    raise HTTPException(status_code=403, detail=f"Permitted users may only select uploaded gallery files for {label}.")
+                resolved_paths.append(candidate)
+            return resolved_paths[0], resolved_paths[1], clean_custom
+        return clean_src, clean_aud, clean_custom
+
+    @app.get("/api/live-route/auth/state")
+    def live_route_auth_state(request: Request, response: Response):
+        ctx = _ctx(request)
+        grant, should_cookie = _resolve_route_grant(request, ctx)
+        if grant and should_cookie:
+            _set_route_cookie(request, response, grant)
+        req_status = route_acl.request_status_for_workspace(ctx.workspace_id)
+        if not grant:
+            return {
+                "authorized": False,
+                "role": None,
+                "owner_configured": owner_configured,
+                "workspace_tag": workspace_tag(secret_bytes, ctx.workspace_id),
+                "request": req_status,
+            }
+        return {
+            "authorized": True,
+            "role": grant["role"],
+            "label": grant.get("label", ""),
+            "allowed_targets": list(grant.get("allowed_targets") or []),
+            "expires_at": int(grant.get("expires_at") or 0),
+            "owner_configured": owner_configured,
+            "workspace_tag": workspace_tag(secret_bytes, ctx.workspace_id),
+            "request": req_status,
+        }
+
+    @app.post("/api/live-route/auth/owner")
+    def live_route_auth_owner(request: Request, response: Response, body: RouteOwnerAuthRequest):
+        _verify_same_origin(request)
+        ctx = _ctx(request)
+        if not owner_configured:
+            raise HTTPException(
+                status_code=503,
+                detail="Owner Master Key is not configured on this server. Set GOLIVE_OWNER_KEY (>= 8 chars) in environment variables.",
+            )
+        keys = _limiter_keys(request, ctx.workspace_id, "owner")
+        allowed, wait_sec = route_limiter.check(keys)
+        if not allowed:
+            raise HTTPException(status_code=429, detail=f"Too many invalid attempts. Try again in {wait_sec}s.")
+        submitted = (body.owner_key or "").strip()
+        if not submitted or len(submitted) > 256 or not secrets.compare_digest(submitted, raw_owner_key):
+            lock_sec = route_limiter.record_failure(keys)
+            msg = f"Invalid Owner Key. Locked for {lock_sec}s." if lock_sec else "Invalid Owner Key."
+            raise HTTPException(status_code=403, detail=msg)
+        route_limiter.clear(keys)
+        grant = route_acl.create_grant(
+            workspace_id=ctx.workspace_id,
+            role="owner",
+            label="Owner Session",
+            ttl_seconds=24 * 3600,
+            owner_key_fp=expected_owner_fp,
+        )
+        _set_route_cookie(request, response, grant)
+        return {"authorized": True, "role": "owner", "expires_at": grant["expires_at"]}
+
+    @app.post("/api/live-route/auth/redeem")
+    def live_route_auth_redeem(request: Request, response: Response, body: RouteRedeemRequest):
+        _verify_same_origin(request)
+        ctx = _ctx(request)
+        keys = _limiter_keys(request, ctx.workspace_id, "redeem")
+        allowed, wait_sec = route_limiter.check(keys)
+        if not allowed:
+            raise HTTPException(status_code=429, detail=f"Too many invalid access code attempts. Retry in {wait_sec}s.")
+        grant = route_acl.redeem_invite(body.code, ctx.workspace_id)
+        if not grant:
+            lock_sec = route_limiter.record_failure(keys)
+            msg = f"Invalid/expired access code. Locked for {wait_sec or lock_sec}s." if lock_sec else "Invalid, used, or expired access code."
+            raise HTTPException(status_code=403, detail=msg)
+        route_limiter.clear(keys)
+        _set_route_cookie(request, response, grant)
+        return {
+            "authorized": True,
+            "role": grant["role"],
+            "label": grant.get("label", ""),
+            "allowed_targets": list(grant.get("allowed_targets") or []),
+            "expires_at": grant["expires_at"],
+        }
+
+    @app.post("/api/live-route/auth/request")
+    def live_route_auth_request(request: Request, body: RouteAccessRequestCreate):
+        _verify_same_origin(request)
+        ctx = _ctx(request)
+        req_keys = _limiter_keys(request, ctx.workspace_id, "req")
+        allowed, wait_sec = request_limiter.check(req_keys)
+        if not allowed:
+            raise HTTPException(status_code=429, detail=f"Too many permission requests. Retry in {wait_sec}s.")
+        try:
+            rec = route_acl.submit_request(ctx.workspace_id, secret_bytes, note=body.note)
+            request_limiter.record_failure(req_keys)
+            return {
+                "submitted": True,
+                "request_id": rec["request_id"],
+                "workspace_tag": rec["workspace_tag"],
+                "status": rec["status"],
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    @app.post("/api/live-route/auth/logout")
+    def live_route_auth_logout(request: Request, response: Response):
+        _verify_same_origin(request)
+        ctx = _ctx(request)
+        grant, _ = _resolve_route_grant(request, ctx)
+        if grant:
+            ctx.route_manager.stop(reason="Signed out of Live Route")
+            route_acl.revoke_grant(grant["grant_id"])
+        response.delete_cookie(ROUTE_COOKIE_NAME)
+        return {"authorized": False}
+
+    @app.get("/api/live-route/admin/overview")
+    def live_route_admin_overview(request: Request):
+        ctx = _ctx(request)
+        _require_route_grant(request, ctx, require_owner=True)
+        snap = route_acl.admin_snapshot(secret_bytes)
+        active_routes = []
+        if single_ctx is not None:
+            st = single_ctx.route_manager.status()
+            if st["state"] == "routing":
+                active_routes.append({"workspace_tag": workspace_tag(secret_bytes, single_ctx.workspace_id), **st})
+        else:
+            with workspaces_lock:
+                items = list(workspaces.values())
+            for item in items:
+                st = item.route_manager.status()
+                if st["state"] == "routing":
+                    active_routes.append({"workspace_tag": workspace_tag(secret_bytes, item.workspace_id), **st})
+        snap["active_routes"] = active_routes
+        return snap
+
+    @app.post("/api/live-route/admin/invites")
+    def live_route_admin_create_invite(request: Request, body: RouteInviteCreateRequest):
+        ctx = _ctx(request)
+        _require_route_grant(request, ctx, require_owner=True)
+        try:
+            targets = normalize_target_list(body.allowed_targets)
+            raw_code, meta = route_acl.create_invite(
+                label=body.label,
+                ttl_minutes=body.ttl_minutes,
+                max_uses=body.max_uses,
+                allowed_targets=targets,
+            )
+            return {"code": raw_code, "invite": meta}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/live-route/admin/requests/{request_id}/approve")
+    def live_route_admin_approve(request: Request, request_id: str, body: RouteApproveRequest):
+        ctx = _ctx(request)
+        _require_route_grant(request, ctx, require_owner=True)
+        try:
+            targets = normalize_target_list(body.allowed_targets)
+            grant = route_acl.approve_request(request_id, ttl_minutes=body.ttl_minutes, allowed_targets=targets)
+            if not grant:
+                raise HTTPException(status_code=404, detail="Pending request not found")
+            return {"approved": True, "grant_id": grant["grant_id"], "expires_at": grant["expires_at"]}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/live-route/admin/requests/{request_id}/deny")
+    def live_route_admin_deny(request: Request, request_id: str):
+        ctx = _ctx(request)
+        _require_route_grant(request, ctx, require_owner=True)
+        if not route_acl.deny_request(request_id):
+            raise HTTPException(status_code=404, detail="Pending request not found")
+        return {"denied": True}
+
+    @app.post("/api/live-route/admin/grants/{grant_id}/revoke")
+    def live_route_admin_revoke_grant(request: Request, grant_id: str):
+        ctx = _ctx(request)
+        _require_route_grant(request, ctx, require_owner=True)
+        wid = route_acl.revoke_grant(grant_id)
+        if wid is None:
+            raise HTTPException(status_code=404, detail="Grant not found")
+        _stop_workspace_route(wid, "Access revoked by owner")
+        return {"revoked": True}
+
+    @app.post("/api/live-route/admin/kill-all")
+    def live_route_admin_kill_all(request: Request):
+        ctx = _ctx(request)
+        owner_grant = _require_route_grant(request, ctx, require_owner=True)
+        affected = route_acl.revoke_all_non_owner(keep_grant_id=owner_grant["grant_id"])
+        for wid in affected:
+            _stop_workspace_route(wid, "All Live Route passes revoked by owner")
+        ctx.route_manager.stop(reason="Stopped by owner Emergency Kill")
+        return {"killed": True, "revoked_workspaces": len(affected)}
+
+    @app.post("/api/live-route/verify")
+    def live_route_verify(request: Request, body: RouteVerifyRequest):
+        ctx = _ctx(request)
+        grant = _require_route_grant(request, ctx)
+        acc = _require_account(ctx, body.uid)
+        try:
+            verified = ctx.route_manager.resolve_and_verify(
+                source_account=acc,
+                target_uid=body.target_uid,
+                target_sid=body.target_sid,
+                share_link=body.share_link,
+                allowed_targets=grant.get("allowed_targets") or None,
+            )
+            return {"success": True, "target": verified}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (LiveApiError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/live-route/start")
+    def live_route_start(request: Request, body: RouteStartRequest):
+        ctx = _ctx(request)
+        grant = _require_route_grant(request, ctx)
+        acc = _require_account(ctx, body.uid)
+        src_path, aud_path, custom_url = _validate_route_media(
+            body.media_mode, body.source_path, body.audio_path, body.custom_kax_url, grant
+        )
+        try:
+            st = ctx.route_manager.start(
+                source_account=acc,
+                target_uid=body.target_uid,
+                target_sid=body.target_sid,
+                share_link=body.share_link,
+                media_mode=body.media_mode,
+                source_path=src_path,
+                audio_path=aud_path,
+                custom_kax_url=custom_url,
+                allowed_targets=grant.get("allowed_targets") or None,
+            )
+            return {"success": True, "status": st}
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (LiveApiError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/live-route/stop")
+    def live_route_stop(request: Request):
+        ctx = _ctx(request)
+        _require_route_grant(request, ctx)
+        return ctx.route_manager.stop(reason="Stopped by user")
+
+    @app.get("/api/live-route/status")
+    def live_route_status(request: Request):
+        ctx = _ctx(request)
+        _require_route_grant(request, ctx)
+        return ctx.route_manager.status()
 
     def _safe_media_path(filename: str) -> str:
         clean_name = os.path.basename(filename or "")

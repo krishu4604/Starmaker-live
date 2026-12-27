@@ -15,6 +15,9 @@ MAGIC = 0x57A73A13
 MAX_FRAME = 4 * 1024 * 1024
 LOGIN, GATEWAY_PING = 0x01000102, 0x01000101
 JOIN, LEAVE, HEARTBEAT, CHAT = 0x02000101, 0x02000102, 0x02000103, 0x02000109
+MSG_TYPE_CHAT = 0
+MSG_TYPE_COMMON = 4
+LIVE_COMMON_STREAM_INFO_CHANGE = 15
 
 
 def varint(value: int) -> bytes:
@@ -153,6 +156,13 @@ def chat_request(token: bytes, text: str, nickname: str, room_type: int = ROOM_T
     return room_request(token, room_type=room_type) + blob(4, message) + blob(5, nickname)
 
 
+def stream_info_change_request(token: bytes, wrap_json: str, nickname: str, room_type: int = ROOM_TYPE_LIVE) -> bytes:
+    """Build SendRoomMessageRequest with MessageType.COMMON (4) + TinyPacket(type=15 STREAM_INFO_CHANGE_NOTIFY)."""
+    tiny = integer(1, LIVE_COMMON_STREAM_INFO_CHANGE) + blob(2, str(wrap_json)) + blob(3, "")
+    message = integer(1, MSG_TYPE_COMMON) + blob(2, tiny)
+    return room_request(token, room_type=room_type) + blob(4, message) + blob(5, nickname)
+
+
 def parse_chat_event(payload: bytes) -> Optional[Dict[str, Any]]:
     command = fields(payload)
     message = fields(first(command, 4, b""))
@@ -222,6 +232,7 @@ class LiveGatewayClient:
         country: str,
         stream_type: str = "zego",
         room_type: int = ROOM_TYPE_LIVE,
+        owner_uid: Optional[int] = None,
     ) -> Dict[str, Any]:
         self.disconnect()
         host, port = parse_host_port(room_addr)
@@ -247,6 +258,7 @@ class LiveGatewayClient:
                         int(room_type),
                         ready,
                         result_box,
+                        owner_uid=int(owner_uid) if owner_uid is not None else None,
                     )
                 )
             finally:
@@ -278,6 +290,7 @@ class LiveGatewayClient:
         room_type: int,
         ready: threading.Event,
         result_box: Dict[str, Any],
+        owner_uid: Optional[int] = None,
     ) -> None:
         self._uid = int(account["uid"])
         self._nickname = str(account.get("nickname") or f"User {self._uid}")
@@ -307,6 +320,7 @@ class LiveGatewayClient:
             )
             await self._request(LOGIN, login_payload)
 
+            join_channel = str(self._uid) if owner_uid is not None else str(target_id)
             join_payload = (
                 blob(1, base_req)
                 + integer(2, target_id)
@@ -317,10 +331,12 @@ class LiveGatewayClient:
                 + blob(7, "android")
                 + blob(9, stream_type or "zego")
                 + blob(10, "live")
-                + blob(11, str(target_id))
+                + blob(11, join_channel)
                 + blob(12, "native_live")
                 + blob(16, blob(1, device) + blob(2, country) + blob(3, "SM-M325F"))
             )
+            if owner_uid is not None:
+                join_payload += blob(17, "") + integer(19, int(owner_uid)) + blob(20, "live_room") + integer(21, 0)
             reply = await self._request(JOIN, join_payload)
             room_token = first(reply, 2, b"")
             if not isinstance(room_token, bytes) or not room_token:
@@ -429,6 +445,49 @@ class LiveGatewayClient:
         fut.result(timeout=8)
         self._add_event("chat", uid=str(self._uid), nickname=self._nickname, text=clean)
         return {"sent": True, "text": clean}
+
+    def send_stream_switch(
+        self,
+        creator_peer_info: str,
+        live_id: int,
+        room_id: int = 0,
+        stream_type: str = "zorro",
+        source: str = "switch",
+    ) -> Dict[str, Any]:
+        """Broadcast STREAM_INFO_CHANGE_NOTIFY (tinyType=15) so in-room viewers switch streams immediately."""
+        peer = str(creator_peer_info or "").strip()
+        if not peer:
+            raise ValueError("creator_peer_info is required.")
+        loop = self._loop
+        if not loop or loop.is_closed() or self.state != "joined":
+            raise ValueError("Live room gateway is not connected.")
+        import json as _json
+
+        info_obj: Dict[str, Any] = {"livId": int(live_id), "groupId": "", "creatorPeerInfo": peer}
+        if room_id and int(room_id) > 0:
+            info_obj["roomId"] = int(room_id)
+        wrap_json = _json.dumps(
+            [
+                {
+                    "type": stream_type,
+                    "rtc_type": stream_type,
+                    "info": _json.dumps(info_obj, separators=(",", ":")),
+                    "render_view": 1,
+                    "source": source,
+                }
+            ],
+            separators=(",", ":"),
+        )
+        fut = asyncio.run_coroutine_threadsafe(
+            self._request(
+                CHAT,
+                stream_info_change_request(self._token, wrap_json, self._nickname, room_type=self._room_type),
+            ),
+            loop,
+        )
+        fut.result(timeout=8)
+        self._add_event("stream_switch", uid=str(self._uid), peer=peer)
+        return {"sent": True, "creator_peer_info": peer}
 
     def disconnect(self) -> None:
         loop = self._loop

@@ -1,6 +1,7 @@
 """Active Go Live session manager: keepalive loop, FFmpeg RTMP publisher, and gateway chat."""
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -160,6 +161,129 @@ def build_ffmpeg_command(
     return cmd
 
 
+def fetch_suaraku_peer_info(live_client: LiveClient, account: Dict[str, Any], live_id: int) -> str:
+    """Query StarMaker's live status under suaraku to read the server-assigned me:// bucket URL."""
+    uid = str(account["uid"])
+    for attempt in range(4):
+        if attempt > 0:
+            time.sleep(0.35)
+        try:
+            status = live_client.get_live_status(account=account, flavor_key="suaraku", user_id=uid)
+        except Exception:
+            continue
+        for entry in status.get("stream_info") or []:
+            raw_info = entry.get("info")
+            if not raw_info:
+                continue
+            try:
+                parsed = json.loads(raw_info) if isinstance(raw_info, str) else raw_info
+            except Exception:
+                continue
+            if isinstance(parsed, dict):
+                peer = str(parsed.get("creatorPeerInfo") or "").strip()
+                entry_live_id = parsed.get("livId") or status.get("live_id")
+                if peer and (not entry_live_id or int(entry_live_id) == int(live_id)):
+                    return peer
+    return ""
+
+
+class FfmpegProcessController:
+    """Shared lifecycle wrapper for an FFmpeg RTMP push subprocess and stderr tailer."""
+
+    def __init__(
+        self,
+        popen_factory: Callable[..., Any] = subprocess.Popen,
+        max_logs: int = 120,
+        lock: Optional[threading.RLock] = None,
+    ) -> None:
+        self.popen_factory = popen_factory
+        self._lock = lock if lock is not None else threading.RLock()
+        self.proc: Optional[Any] = None
+        self.log_thread: Optional[threading.Thread] = None
+        self.logs: deque = deque(maxlen=max_logs)
+        self.running: bool = False
+        self.exit_code: Optional[int] = None
+
+    def clear_logs(self) -> None:
+        with self._lock:
+            self.logs.clear()
+            self.exit_code = None
+
+    def start(
+        self,
+        push_url: str,
+        media_mode: str,
+        source_path: str,
+        audio_path: str,
+        width: int = 544,
+        height: int = 960,
+    ) -> None:
+        if not shutil.which("ffmpeg"):
+            raise ValueError("ffmpeg executable was not found in PATH.")
+        cmd = build_ffmpeg_command(
+            push_url=push_url,
+            media_mode=media_mode,
+            source_path=source_path,
+            audio_path=audio_path,
+            width=width,
+            height=height,
+        )
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = self.popen_factory(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=creationflags,
+        )
+        with self._lock:
+            self.proc = proc
+            self.running = True
+            self.logs.append(f"Started FFmpeg ({media_mode}) -> RTMP ingest.")
+
+        def _tail_logs() -> None:
+            try:
+                if proc.stderr is not None:
+                    for raw_line in proc.stderr:
+                        line = re.sub(r"(rtmps?://[^\s'\"?]+)\?[^\s'\"]+", r"\1?[redacted]", raw_line.strip())
+                        if line:
+                            self.logs.append(line)
+            finally:
+                rc = proc.poll()
+                if rc is None:
+                    rc = proc.wait()
+                with self._lock:
+                    self.exit_code = rc
+                    if self.proc is proc:
+                        self.running = False
+                        self.logs.append(f"FFmpeg exited with code {rc}.")
+
+        self.log_thread = threading.Thread(target=_tail_logs, name="golive-ffmpeg-log", daemon=True)
+        self.log_thread.start()
+
+    def stop(self) -> None:
+        with self._lock:
+            proc = self.proc
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                self.running = False
+                self.proc = None
+
+
 class BroadcastManager:
     """Coordinates live prepare, start, keepalive heartbeats, FFmpeg RTMP push, gateway chat, and stop."""
 
@@ -175,9 +299,8 @@ class BroadcastManager:
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._keepalive_thread: Optional[threading.Thread] = None
-        self._ffmpeg_proc: Optional[Any] = None
-        self._ffmpeg_log_thread: Optional[threading.Thread] = None
-        self._ffmpeg_logs: deque = deque(maxlen=120)
+        self._ffmpeg = FfmpegProcessController(popen_factory=popen_factory, lock=self._lock)
+        self._ffmpeg_logs = self._ffmpeg.logs
         self._gateway = LiveGatewayClient()
 
         self.state: str = "idle"  # idle | prepared | live | error
@@ -193,33 +316,25 @@ class BroadcastManager:
         self.keepalive_count: int = 0
         self.last_keepalive_at: float = 0.0
         self.media_mode: str = "none"
-        self.ffmpeg_running: bool = False
-        self.ffmpeg_exit_code: Optional[int] = None
+
+    @property
+    def ffmpeg_running(self) -> bool:
+        return self._ffmpeg.running
+
+    @ffmpeg_running.setter
+    def ffmpeg_running(self, value: bool) -> None:
+        self._ffmpeg.running = bool(value)
+
+    @property
+    def ffmpeg_exit_code(self) -> Optional[int]:
+        return self._ffmpeg.exit_code
+
+    @ffmpeg_exit_code.setter
+    def ffmpeg_exit_code(self, value: Optional[int]) -> None:
+        self._ffmpeg.exit_code = value
 
     def _fetch_suaraku_peer_info(self, account: Dict[str, Any], live_id: int) -> str:
-        """Query StarMaker's live status under suaraku to read the server-assigned me:// bucket URL."""
-        uid = str(account["uid"])
-        for attempt in range(3):
-            if attempt > 0:
-                time.sleep(0.35)
-            try:
-                status = self.live_client.get_live_status(account=account, flavor_key="suaraku", user_id=uid)
-            except Exception:
-                continue
-            for entry in status.get("stream_info") or []:
-                raw_info = entry.get("info")
-                if not raw_info:
-                    continue
-                try:
-                    parsed = json.loads(raw_info) if isinstance(raw_info, str) else raw_info
-                except Exception:
-                    continue
-                if isinstance(parsed, dict):
-                    peer = str(parsed.get("creatorPeerInfo") or "").strip()
-                    entry_live_id = parsed.get("livId") or status.get("live_id")
-                    if peer and (not entry_live_id or int(entry_live_id) == int(live_id)):
-                        return peer
-        return ""
+        return fetch_suaraku_peer_info(self.live_client, account, live_id)
 
     def prepare(
         self,
@@ -544,65 +659,15 @@ class BroadcastManager:
         source_path: str,
         audio_path: str,
     ) -> None:
-        if not shutil.which("ffmpeg"):
-            raise ValueError("ffmpeg executable was not found in PATH.")
-        cmd = build_ffmpeg_command(
+        self._ffmpeg.start(
             push_url=push_url,
             media_mode=media_mode,
             source_path=source_path,
             audio_path=audio_path,
         )
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        proc = self.popen_factory(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=creationflags,
-        )
-        self._ffmpeg_proc = proc
-        self.ffmpeg_running = True
-        self._ffmpeg_logs.append(f"Started FFmpeg ({media_mode}) -> RTMP ingest.")
-
-        def _tail_logs() -> None:
-            try:
-                if proc.stderr is not None:
-                    for raw_line in proc.stderr:
-                        line = raw_line.strip()
-                        if line:
-                            self._ffmpeg_logs.append(line)
-            finally:
-                rc = proc.poll()
-                if rc is None:
-                    rc = proc.wait()
-                with self._lock:
-                    self.ffmpeg_exit_code = rc
-                    if self._ffmpeg_proc is proc:
-                        self.ffmpeg_running = False
-                        self._ffmpeg_logs.append(f"FFmpeg exited with code {rc}.")
-
-        self._ffmpeg_log_thread = threading.Thread(target=_tail_logs, name="golive-ffmpeg-log", daemon=True)
-        self._ffmpeg_log_thread.start()
 
     def _stop_ffmpeg(self) -> None:
-        proc = self._ffmpeg_proc
-        if proc is None:
-            return
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=2)
-        except Exception:
-            pass
-        finally:
-            self.ffmpeg_running = False
-            self._ffmpeg_proc = None
+        self._ffmpeg.stop()
 
     def _keepalive_loop(self, account: Dict[str, Any], flavor_key: str, live_id: int) -> None:
         while not self._stop_event.wait(self.keepalive_interval):

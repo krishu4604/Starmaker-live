@@ -6,6 +6,7 @@ const state = {
   ffmpegAvailable: false,
   prepared: null,
   mediaFiles: [],
+  routeAuth: { authorized: false, role: null, owner_configured: false },
 };
 
 function showToast(message, isError = false) {
@@ -170,6 +171,35 @@ async function loadMediaFiles(selectPath = "") {
     if (selectPath && f.path === selectPath) {
       sel.value = f.name;
       setSelectedMediaFile(f);
+    }
+  }
+
+  const routeSel = document.getElementById("routeSavedMediaSelect");
+  if (routeSel) {
+    const prevVal = routeSel.value;
+    routeSel.innerHTML = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = state.mediaFiles.length
+      ? `-- Choose from ${state.mediaFiles.length} saved gallery file(s) --`
+      : "-- Upload a file in Broadcast Setup first --";
+    routeSel.appendChild(defOpt);
+    for (const f of state.mediaFiles) {
+      const opt = document.createElement("option");
+      opt.value = f.path;
+      const mb = (f.size / (1024 * 1024)).toFixed(1);
+      opt.textContent = `[${f.kind}] ${f.name} (${mb} MB)`;
+      routeSel.appendChild(opt);
+    }
+    if (prevVal && state.mediaFiles.some((f) => f.path === prevVal)) {
+      routeSel.value = prevVal;
+    } else if (selectPath) {
+      routeSel.value = selectPath;
+      const picked = state.mediaFiles.find((f) => f.path === selectPath);
+      if (picked) {
+        if (picked.kind === "audio") document.getElementById("routeAudioPath").value = picked.path;
+        else document.getElementById("routeSourcePath").value = picked.path;
+      }
     }
   }
 }
@@ -458,7 +488,346 @@ document.getElementById("copyPeerBtn").addEventListener("click", () => {
 
 (async () => {
   updateMediaInputs();
-  await Promise.all([loadFlavors(), loadAccounts(), loadMediaFiles()]);
-  await pollStatus();
+  updateRouteMediaInputs();
+  await Promise.all([loadFlavors(), loadAccounts(), loadMediaFiles(), refreshRouteAuth()]);
+  await Promise.all([pollStatus(), pollRouteStatus()]);
   setInterval(pollStatus, 2000);
+  setInterval(pollRouteStatus, 3000);
 })();
+
+function formatExpiry(ts) {
+  if (!ts) return "No expiry";
+  const diff = Math.max(0, Math.floor(ts - Date.now() / 1000));
+  if (diff < 60) return `${diff}s left`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m left`;
+  return `${(diff / 3600).toFixed(1)}h left`;
+}
+
+function updateRouteMediaInputs() {
+  const el = document.getElementById("routeMediaMode");
+  if (!el) return;
+  const mode = el.value;
+  document.getElementById("routeSourceWrap").classList.toggle("hidden", !["media_file", "image_audio", "stream_url"].includes(mode));
+  document.getElementById("routeAudioWrap").classList.toggle("hidden", mode !== "image_audio");
+}
+
+async function refreshRouteAuth() {
+  try {
+    const auth = await api("/api/live-route/auth/state");
+    state.routeAuth = auth;
+    const badge = document.getElementById("routeLockBadge");
+    const lockedView = document.getElementById("routeLockedView");
+    const unlockedView = document.getElementById("routeUnlockedView");
+    const logoutBtn = document.getElementById("routeLogoutBtn");
+    const ownerAdmin = document.getElementById("routeOwnerAdmin");
+
+    document.getElementById("routeWorkspaceTag").textContent = auth.workspace_tag || "-";
+    document.getElementById("routeOwnerHint").innerHTML = auth.owner_configured
+      ? "Only the server owner with <code>GOLIVE_OWNER_KEY</code> can unlock directly or issue passes."
+      : "<strong>Owner Key not configured:</strong> Set <code>GOLIVE_OWNER_KEY</code> (>= 8 chars) on the server / Railway Variables.";
+
+    const reqText = document.getElementById("routeRequestStatusText");
+    if (auth.request && auth.request.status) {
+      reqText.textContent = `Last request status: ${auth.request.status.toUpperCase()} (${auth.request.note || ""})`;
+    } else {
+      reqText.textContent = "";
+    }
+
+    if (auth.authorized) {
+      badge.textContent = auth.role === "owner" ? "OWNER UNLOCKED" : "PERMITTED";
+      badge.classList.add("unlocked");
+      lockedView.classList.add("hidden");
+      unlockedView.classList.remove("hidden");
+      logoutBtn.classList.remove("hidden");
+
+      document.getElementById("routeRoleDisplay").textContent = auth.role === "owner" ? "Owner (Admin)" : `Permitted (${auth.label || "User"})`;
+      document.getElementById("routeAuthWsTag").textContent = auth.workspace_tag || "-";
+      document.getElementById("routeScopeDisplay").textContent = (auth.allowed_targets && auth.allowed_targets.length) ? auth.allowed_targets.join(", ") : "Any Live B";
+      document.getElementById("routeExpiryDisplay").textContent = formatExpiry(auth.expires_at);
+
+      const isOwner = auth.role === "owner";
+      ownerAdmin.classList.toggle("hidden", !isOwner);
+      if (isOwner) await refreshOwnerOverview();
+    } else {
+      badge.textContent = "LOCKED";
+      badge.classList.remove("unlocked");
+      lockedView.classList.remove("hidden");
+      unlockedView.classList.add("hidden");
+      logoutBtn.classList.add("hidden");
+      ownerAdmin.classList.add("hidden");
+    }
+  } catch (_) {}
+}
+
+async function pollRouteStatus() {
+  if (!state.routeAuth || !state.routeAuth.authorized) return;
+  try {
+    const st = await api("/api/live-route/status");
+    const routing = st.state === "routing";
+    document.getElementById("routeStatState").textContent = st.state || "idle";
+    document.getElementById("routeStatUptime").textContent = `${st.uptime_sec || 0}s`;
+    document.getElementById("routeStatAlive").textContent = String(st.keepalive_count || 0);
+    document.getElementById("routeStatSwitch").textContent = st.switch_mode || "-";
+    document.getElementById("routeMeUrlDisplay").value = st.source_me_url || "";
+    document.getElementById("routeStartBtn").disabled = routing;
+    document.getElementById("routeStopBtn").disabled = !routing;
+
+    const logs = document.getElementById("routeFfmpegLogs");
+    logs.textContent = (st.ffmpeg_logs || []).join("\n");
+    logs.scrollTop = logs.scrollHeight;
+  } catch (err) {
+    if (String(err.message || "").includes("403") || String(err.message || "").toLowerCase().includes("permission")) {
+      await refreshRouteAuth();
+    }
+  }
+}
+
+async function refreshOwnerOverview() {
+  if (!state.routeAuth || state.routeAuth.role !== "owner") return;
+  try {
+    const snap = await api("/api/live-route/admin/overview");
+    const reqList = document.getElementById("pendingRequestsList");
+    reqList.innerHTML = "";
+    if (!snap.requests || !snap.requests.length) {
+      reqList.innerHTML = `<p class="hint">No pending permission requests.</p>`;
+    } else {
+      for (const req of snap.requests) {
+        const item = document.createElement("div");
+        item.className = "acc-item";
+        const info = document.createElement("div");
+        const title = document.createElement("div");
+        title.className = "acc-name";
+        title.textContent = `${req.note || "Access Request"} (${req.workspace_tag})`;
+        info.appendChild(title);
+
+        const actions = document.createElement("div");
+        actions.className = "copy-row";
+        const approveBtn = document.createElement("button");
+        approveBtn.type = "button";
+        approveBtn.className = "btn go small";
+        approveBtn.textContent = "Approve 1h";
+        approveBtn.addEventListener("click", async () => {
+          const scope = window.prompt("Optional Target B UID allowlist (leave blank for any):", "") || "";
+          try {
+            await api(`/api/live-route/admin/requests/${req.request_id}/approve`, {
+              method: "POST",
+              body: JSON.stringify({ ttl_minutes: 60, allowed_targets: scope }),
+            });
+            showToast(`Approved workspace ${req.workspace_tag}`);
+            await refreshOwnerOverview();
+          } catch (e) { showToast(e.message, true); }
+        });
+
+        const denyBtn = document.createElement("button");
+        denyBtn.type = "button";
+        denyBtn.className = "btn danger small";
+        denyBtn.textContent = "Deny";
+        denyBtn.addEventListener("click", async () => {
+          try {
+            await api(`/api/live-route/admin/requests/${req.request_id}/deny`, { method: "POST" });
+            await refreshOwnerOverview();
+          } catch (e) { showToast(e.message, true); }
+        });
+        actions.appendChild(approveBtn);
+        actions.appendChild(denyBtn);
+        item.appendChild(info);
+        item.appendChild(actions);
+        reqList.appendChild(item);
+      }
+    }
+
+    const grantsList = document.getElementById("activeGrantsList");
+    grantsList.innerHTML = "";
+    const grants = snap.grants || [];
+    if (!grants.length) {
+      grantsList.innerHTML = `<p class="hint">No active grants.</p>`;
+    } else {
+      for (const g of grants) {
+        const item = document.createElement("div");
+        item.className = "acc-item";
+        const info = document.createElement("div");
+        const title = document.createElement("div");
+        title.className = "acc-name";
+        title.textContent = `[${g.role.toUpperCase()}] ${g.label || g.workspace_tag}`;
+        const sub = document.createElement("div");
+        sub.className = "acc-sub";
+        sub.textContent = `WS: ${g.workspace_tag} · ${formatExpiry(g.expires_at)}${(g.allowed_targets && g.allowed_targets.length) ? " · Targets: " + g.allowed_targets.join(",") : ""}`;
+        info.appendChild(title);
+        info.appendChild(sub);
+
+        const revBtn = document.createElement("button");
+        revBtn.type = "button";
+        revBtn.className = "btn danger small";
+        revBtn.textContent = "Revoke";
+        revBtn.addEventListener("click", async () => {
+          try {
+            await api(`/api/live-route/admin/grants/${g.grant_id}/revoke`, { method: "POST" });
+            showToast(`Revoked grant ${g.workspace_tag}`);
+            await refreshRouteAuth();
+          } catch (e) { showToast(e.message, true); }
+        });
+        item.appendChild(info);
+        item.appendChild(revBtn);
+        grantsList.appendChild(item);
+      }
+    }
+  } catch (_) {}
+}
+
+document.getElementById("routeMediaMode").addEventListener("change", updateRouteMediaInputs);
+document.getElementById("routeSavedMediaSelect").addEventListener("change", (e) => {
+  const path = e.target.value;
+  if (!path) return;
+  const f = state.mediaFiles.find((item) => item.path === path);
+  if (f && f.kind === "audio") {
+    document.getElementById("routeMediaMode").value = "image_audio";
+    document.getElementById("routeAudioPath").value = f.path;
+  } else {
+    document.getElementById("routeSourcePath").value = path;
+  }
+  updateRouteMediaInputs();
+});
+
+document.getElementById("routeOwnerForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const keyInput = document.getElementById("routeOwnerKeyInput");
+  const owner_key = keyInput.value;
+  keyInput.value = "";
+  try {
+    await api("/api/live-route/auth/owner", { method: "POST", body: JSON.stringify({ owner_key }) });
+    await refreshRouteAuth();
+    await pollRouteStatus();
+    showToast("Owner Live Route Console unlocked.");
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+document.getElementById("routeRedeemForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const codeInput = document.getElementById("routeInviteCode");
+  const code = codeInput.value;
+  codeInput.value = "";
+  try {
+    await api("/api/live-route/auth/redeem", { method: "POST", body: JSON.stringify({ code }) });
+    await refreshRouteAuth();
+    await pollRouteStatus();
+    showToast("Access code accepted — Live Route unlocked!");
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+document.getElementById("routeRequestForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    const res = await api("/api/live-route/auth/request", {
+      method: "POST",
+      body: JSON.stringify({ note: document.getElementById("routeRequestNote").value }),
+    });
+    await refreshRouteAuth();
+    showToast(`Permission request submitted (Workspace ${res.workspace_tag}). Ask Owner to approve.`);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+document.getElementById("routeRefreshAuthBtn").addEventListener("click", refreshRouteAuth);
+document.getElementById("routeLogoutBtn").addEventListener("click", async () => {
+  await api("/api/live-route/auth/logout", { method: "POST" });
+  await refreshRouteAuth();
+  showToast("Live Route locked.");
+});
+
+document.getElementById("routeCreateInviteForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    const res = await api("/api/live-route/admin/invites", {
+      method: "POST",
+      body: JSON.stringify({
+        label: document.getElementById("inviteLabel").value,
+        ttl_minutes: Number(document.getElementById("inviteTtl").value || 60),
+        max_uses: Number(document.getElementById("inviteMaxUses").value || 1),
+        allowed_targets: document.getElementById("inviteAllowedTargets").value,
+      }),
+    });
+    const out = document.getElementById("generatedInviteOutput");
+    out.value = res.code;
+    document.getElementById("generatedInviteBox").classList.remove("hidden");
+    showToast("Access code created! Copy it now — it is never shown again.");
+    await refreshOwnerOverview();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+document.getElementById("copyInviteBtn").addEventListener("click", () => {
+  const val = document.getElementById("generatedInviteOutput").value;
+  if (val) navigator.clipboard.writeText(val).then(() => showToast("Copied one-time access code"));
+});
+
+document.getElementById("refreshAdminBtn").addEventListener("click", refreshOwnerOverview);
+document.getElementById("routeKillAllBtn").addEventListener("click", async () => {
+  try {
+    const res = await api("/api/live-route/admin/kill-all", { method: "POST" });
+    showToast(`Emergency kill complete (revoked ${res.revoked_workspaces} workspace grant(s)).`);
+    await refreshOwnerOverview();
+    await pollRouteStatus();
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+document.getElementById("routeVerifyBtn").addEventListener("click", async () => {
+  if (!state.selectedUid) return showToast("Select Account A in Section 1 first.", true);
+  try {
+    const res = await api("/api/live-route/verify", {
+      method: "POST",
+      body: JSON.stringify({
+        uid: state.selectedUid,
+        target_uid: document.getElementById("routeTargetUid").value,
+        target_sid: document.getElementById("routeTargetSid").value,
+        share_link: document.getElementById("routeShareLink").value,
+      }),
+    });
+    const t = res.target;
+    document.getElementById("routeTargetUid").value = t.target_uid;
+    document.getElementById("routeVerifyInfo").textContent = `Verified live: ${t.target_nickname || t.target_uid} (live_id=${t.live_id}, room_id=${t.room_id})`;
+    showToast(`Target B verified: live_id=${t.live_id}`);
+  } catch (err) {
+    document.getElementById("routeVerifyInfo").textContent = err.message;
+    showToast(err.message, true);
+  }
+});
+
+document.getElementById("routeStartBtn").addEventListener("click", async () => {
+  if (!state.selectedUid) return showToast("Select Account A in Section 1 first.", true);
+  try {
+    const res = await api("/api/live-route/start", {
+      method: "POST",
+      body: JSON.stringify({
+        uid: state.selectedUid,
+        target_uid: document.getElementById("routeTargetUid").value,
+        target_sid: document.getElementById("routeTargetSid").value,
+        share_link: document.getElementById("routeShareLink").value,
+        media_mode: document.getElementById("routeMediaMode").value,
+        source_path: document.getElementById("routeSourcePath").value,
+        audio_path: document.getElementById("routeAudioPath").value,
+      }),
+    });
+    await pollRouteStatus();
+    showToast(`Live Route active (${res.status.switch_mode})`);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+document.getElementById("routeStopBtn").addEventListener("click", async () => {
+  try {
+    await api("/api/live-route/stop", { method: "POST" });
+    await pollRouteStatus();
+    showToast("Live Route stopped and Target B restored.");
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
