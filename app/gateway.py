@@ -173,6 +173,27 @@ def ktv_stream_info_request(room_id: int) -> bytes:
     return blob(1, b"") + integer(2, int(room_id))
 
 
+def _collect_nested_strings(data: Any, depth: int = 0, out: Optional[List[str]] = None) -> List[str]:
+    if out is None:
+        out = []
+    if depth > 4 or not isinstance(data, (bytes, bytearray)) or not data:
+        return out
+    try:
+        parsed = fields(bytes(data))
+        for vals in parsed.values():
+            for v in vals:
+                if isinstance(v, (bytes, bytearray)):
+                    _collect_nested_strings(v, depth + 1, out)
+    except Exception:
+        txt = bytes(data).decode("utf-8", errors="ignore").strip()
+        if txt and ("{" in txt or "://" in txt):
+            out.append(txt)
+    if depth == 0:
+        # Also include raw UTF-8 strings on leaf bytes even if they partially resemble protobuf
+        pass
+    return out
+
+
 def parse_ktv_singer(raw: bytes, fallback_stream_info: Any = b"") -> Dict[str, Any]:
     """Decode KTV Singer protobuf message (uid, song_id, status, singing_id, apub/aply)."""
     import json as _json
@@ -198,36 +219,44 @@ def parse_ktv_singer(raw: bytes, fallback_stream_info: Any = b"") -> Dict[str, A
     if isinstance(ext_bytes, (bytes, bytearray)) and ext_bytes:
         try:
             ext_fields = fields(ext_bytes)
-            s5 = _to_text(first(ext_fields, 5, b"")).strip()
-            if s5:
-                candidates.append(s5)
             for tag_vals in ext_fields.values():
                 for item in tag_vals:
                     txt = _to_text(item).strip()
-                    if txt.startswith("{") and txt not in candidates:
+                    if txt and txt not in candidates:
                         candidates.append(txt)
         except Exception:
             pass
-    fb = _to_text(fallback_stream_info).strip()
-    if fb:
-        candidates.append(fb)
+    for nested in _collect_nested_strings(raw):
+        if nested not in candidates:
+            candidates.append(nested)
+    fb_list = fallback_stream_info if isinstance(fallback_stream_info, list) else [fallback_stream_info]
+    for fb_raw in fb_list:
+        fb = _to_text(fb_raw).strip()
+        if fb and fb not in candidates:
+            candidates.append(fb)
+        if isinstance(fb_raw, (bytes, bytearray)):
+            for nested in _collect_nested_strings(fb_raw):
+                if nested not in candidates:
+                    candidates.append(nested)
 
     apub = ""
     aply = ""
     stream_keys: List[str] = []
     for raw_json in candidates:
-        if not raw_json.startswith("{"):
-            continue
-        try:
-            parsed = _json.loads(raw_json)
-            if isinstance(parsed, dict):
-                stream_keys = sorted(str(k) for k in parsed.keys())
-                apub = str(parsed.get("apub") or parsed.get("pub_url") or parsed.get("push_url") or "").strip()
-                aply = str(parsed.get("aply") or parsed.get("play_url") or "").strip()
-                if apub or aply:
-                    break
-        except Exception:
-            pass
+        if raw_json.startswith("{"):
+            try:
+                parsed = _json.loads(raw_json)
+                if isinstance(parsed, dict):
+                    stream_keys = sorted(str(k) for k in parsed.keys())
+                    apub = str(parsed.get("apub") or parsed.get("pub_url") or parsed.get("push_url") or "").strip()
+                    aply = str(parsed.get("aply") or parsed.get("play_url") or "").strip()
+                    if apub or aply:
+                        break
+            except Exception:
+                pass
+        elif "://" in raw_json and not apub:
+            if "apub" in raw_json or raw_json.startswith(("rtmp://", "rtmps://", "kax://", "me://")):
+                apub = raw_json
 
     return {
         "uid": str(uid) if uid > 0 else "",
@@ -590,10 +619,10 @@ class LiveGatewayClient:
         )
         resp_fields = fut.result(timeout=9)
         singer_raw = first(resp_fields, 6, b"")
-        fallback_meta = first(resp_fields, 2, b"")
+        fallbacks = [first(resp_fields, t, b"") for t in sorted(resp_fields.keys()) if t not in (1, 6)]
         parsed = parse_ktv_singer(
             singer_raw if isinstance(singer_raw, (bytes, bytearray)) else b"",
-            fallback_stream_info=fallback_meta,
+            fallback_stream_info=fallbacks,
         )
         parsed["response_tags"] = sorted(int(k) for k in resp_fields.keys())
         return parsed

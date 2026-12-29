@@ -1039,7 +1039,7 @@ document.getElementById("ktvVerifyBtn").addEventListener("click", async () => {
     const k = res.ktv;
     if (k.target_uid) document.getElementById("ktvTargetUid").value = k.target_uid;
     document.getElementById("ktvVerifyInfo").textContent =
-      `Room ${k.room_id} (${k.room_title}) · Singer UID: ${k.current_singer_uid || "none"} · Status: ${k.status_label} · Singing ID: ${k.singing_id} · Elapsed: ${k.current_time_sec}/${k.duration_sec}s · Stream scheme: ${k.apub_scheme || "none"}${(k.stream_keys && k.stream_keys.length) ? " · keys=" + k.stream_keys.join(",") : ""}`;
+      `Room ${k.room_id} (${k.room_title}) · Singer UID: ${k.current_singer_uid || "none"} · Status: ${k.status_label} · Singing ID: ${k.singing_id} · Elapsed: ${k.current_time_sec}/${k.duration_sec}s · stream_type=${k.stream_type || 0} · scheme=${k.apub_scheme || "none"} · rtags=${(k.response_tags || []).join(",")} · stags=${(k.singer_tags || []).join(",")}${(k.stream_keys && k.stream_keys.length) ? " · keys=" + k.stream_keys.join(",") : ""}`;
     showToast(`KTV turn checked (${k.status_label})`);
   } catch (err) {
     document.getElementById("ktvVerifyInfo").textContent = err.message;
