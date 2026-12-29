@@ -143,6 +143,12 @@ class KtvRouteManager:
             )
             singer = gw.get_ktv_stream_info(resolved_room_id)
             queue_info = gw.get_ktv_queue()
+            q_singer = queue_info.get("singer") or {}
+            if not singer.get("apub") and q_singer.get("apub"):
+                singer = dict(singer)
+                singer["apub"] = q_singer["apub"]
+                singer["aply"] = q_singer.get("aply") or singer.get("aply", "")
+                singer["stream_keys"] = q_singer.get("stream_keys") or singer.get("stream_keys", [])
         except Exception:
             gw.disconnect()
             raise
@@ -221,8 +227,14 @@ class KtvRouteManager:
             push_url = clean_custom or apub
             scheme = _url_scheme(push_url)
             if not push_url or not push_url.startswith(("rtmp://", "rtmps://")):
+                diag = (
+                    f"stream_type={verified.get('stream_type', 0)}, "
+                    f"rtags={verified.get('response_tags')}, "
+                    f"stags={verified.get('singer_tags')}, "
+                    f"keys={verified.get('stream_keys')}"
+                )
                 raise ValueError(
-                    f"KTV publisher returned scheme '{scheme or 'empty'}', which requires StarMaker native Kax (libstari) transport rather than RTMP FFmpeg push."
+                    f"KTV publisher returned scheme '{scheme or 'empty'}' ({diag}), which requires StarMaker native Kax (libstari) transport or missing KAX stream metadata."
                 )
 
             cmd = build_ktv_audio_ffmpeg_command(
