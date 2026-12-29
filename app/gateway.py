@@ -173,7 +173,7 @@ def ktv_stream_info_request(room_id: int) -> bytes:
     return blob(1, b"") + integer(2, int(room_id))
 
 
-def parse_ktv_singer(raw: bytes) -> Dict[str, Any]:
+def parse_ktv_singer(raw: bytes, fallback_stream_info: Any = b"") -> Dict[str, Any]:
     """Decode KTV Singer protobuf message (uid, song_id, status, singing_id, apub/aply)."""
     import json as _json
 
@@ -188,19 +188,44 @@ def parse_ktv_singer(raw: bytes) -> Dict[str, Any]:
     song_start_time = int(first(f, 18, 0) or 0)
     sing_prepare_time = int(first(f, 19, 0) or 0)
 
+    def _to_text(val: Any) -> str:
+        if isinstance(val, (bytes, bytearray)):
+            return val.decode("utf-8", errors="replace")
+        return str(val or "")
+
+    candidates: List[str] = []
     ext_bytes = first(f, 9, b"")
-    ext_fields = fields(ext_bytes) if isinstance(ext_bytes, (bytes, bytearray)) and ext_bytes else {}
-    stream_info_raw = first(ext_fields, 5, b"")
-    stream_info_str = stream_info_raw.decode("utf-8", errors="replace") if isinstance(stream_info_raw, (bytes, bytearray)) else str(stream_info_raw or "")
+    if isinstance(ext_bytes, (bytes, bytearray)) and ext_bytes:
+        try:
+            ext_fields = fields(ext_bytes)
+            s5 = _to_text(first(ext_fields, 5, b"")).strip()
+            if s5:
+                candidates.append(s5)
+            for tag_vals in ext_fields.values():
+                for item in tag_vals:
+                    txt = _to_text(item).strip()
+                    if txt.startswith("{") and txt not in candidates:
+                        candidates.append(txt)
+        except Exception:
+            pass
+    fb = _to_text(fallback_stream_info).strip()
+    if fb:
+        candidates.append(fb)
 
     apub = ""
     aply = ""
-    if stream_info_str.strip().startswith("{"):
+    stream_keys: List[str] = []
+    for raw_json in candidates:
+        if not raw_json.startswith("{"):
+            continue
         try:
-            parsed = _json.loads(stream_info_str)
+            parsed = _json.loads(raw_json)
             if isinstance(parsed, dict):
-                apub = str(parsed.get("apub") or "").strip()
-                aply = str(parsed.get("aply") or "").strip()
+                stream_keys = sorted(str(k) for k in parsed.keys())
+                apub = str(parsed.get("apub") or parsed.get("pub_url") or parsed.get("push_url") or "").strip()
+                aply = str(parsed.get("aply") or parsed.get("play_url") or "").strip()
+                if apub or aply:
+                    break
         except Exception:
             pass
 
@@ -218,6 +243,8 @@ def parse_ktv_singer(raw: bytes) -> Dict[str, Any]:
         "aply": aply,
         "has_apub": bool(apub),
         "has_aply": bool(aply),
+        "stream_keys": stream_keys,
+        "singer_tags": sorted(int(k) for k in f.keys()),
     }
 
 
@@ -563,7 +590,13 @@ class LiveGatewayClient:
         )
         resp_fields = fut.result(timeout=9)
         singer_raw = first(resp_fields, 6, b"")
-        return parse_ktv_singer(singer_raw if isinstance(singer_raw, (bytes, bytearray)) else b"")
+        fallback_meta = first(resp_fields, 2, b"")
+        parsed = parse_ktv_singer(
+            singer_raw if isinstance(singer_raw, (bytes, bytearray)) else b"",
+            fallback_stream_info=fallback_meta,
+        )
+        parsed["response_tags"] = sorted(int(k) for k in resp_fields.keys())
+        return parsed
 
     def get_ktv_queue(self) -> Dict[str, Any]:
         """Fetch current KTV singing queue snapshot (0x02000105)."""

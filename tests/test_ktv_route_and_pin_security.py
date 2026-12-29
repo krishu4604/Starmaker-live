@@ -100,6 +100,12 @@ def test_ktv_singer_protobuf_decoder():
     assert parsed["apub"] == "rtmp://1.2.3.4/ktv/stream"
     assert parsed["has_aply"] is True
 
+    # Also verify fallback_stream_info (response[2]) works when Singer field 9 is empty.
+    singer_no_ext = integer(1, 7318349400405164) + integer(6, 1) + integer(7, 991123)
+    parsed_fb = parse_ktv_singer(singer_no_ext, fallback_stream_info=stream_json.encode("utf-8"))
+    assert parsed_fb["apub"] == "rtmp://1.2.3.4/ktv/stream"
+    assert parsed_fb["stream_keys"] == ["aply", "apub"]
+
 
 def test_dual_pin_vs_live_password_isolation_and_ktv_route(tmp_path, monkeypatch):
     monkeypatch.setattr("shutil.which", lambda name: "ffmpeg")

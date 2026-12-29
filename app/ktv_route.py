@@ -167,6 +167,8 @@ class KtvRouteManager:
             "has_apub": bool(apub),
             "apub_scheme": _url_scheme(apub),
             "has_aply": bool(singer.get("has_aply")),
+            "stream_keys": list(singer.get("stream_keys") or []),
+            "response_tags": list(singer.get("response_tags") or []),
             "queue_count": int(queue_info.get("queue_count") or 0),
             "addrs": addrs,
             "_apub_raw": apub,

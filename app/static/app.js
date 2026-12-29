@@ -1039,7 +1039,7 @@ document.getElementById("ktvVerifyBtn").addEventListener("click", async () => {
     const k = res.ktv;
     if (k.target_uid) document.getElementById("ktvTargetUid").value = k.target_uid;
     document.getElementById("ktvVerifyInfo").textContent =
-      `Room ${k.room_id} (${k.room_title}) · Singer UID: ${k.current_singer_uid || "none"} · Status: ${k.status_label} · Singing ID: ${k.singing_id} · Elapsed: ${k.current_time_sec}/${k.duration_sec}s · Stream scheme: ${k.apub_scheme || "none"}`;
+      `Room ${k.room_id} (${k.room_title}) · Singer UID: ${k.current_singer_uid || "none"} · Status: ${k.status_label} · Singing ID: ${k.singing_id} · Elapsed: ${k.current_time_sec}/${k.duration_sec}s · Stream scheme: ${k.apub_scheme || "none"}${(k.stream_keys && k.stream_keys.length) ? " · keys=" + k.stream_keys.join(",") : ""}`;
     showToast(`KTV turn checked (${k.status_label})`);
   } catch (err) {
     document.getElementById("ktvVerifyInfo").textContent = err.message;
@@ -1048,7 +1048,14 @@ document.getElementById("ktvVerifyBtn").addEventListener("click", async () => {
 });
 
 document.getElementById("ktvStartBtn").addEventListener("click", async () => {
-  if (!state.selectedUid) return showToast("Select Account A in Section 1 first.", true);
+  if (!state.selectedUid) {
+    const msg = "Select Account A in Section 1 first.";
+    document.getElementById("ktvVerifyInfo").textContent = msg;
+    return showToast(msg, true);
+  }
+  const btn = document.getElementById("ktvStartBtn");
+  btn.disabled = true;
+  document.getElementById("ktvVerifyInfo").textContent = "Connecting to KTV room & verifying singer...";
   try {
     const res = await api("/api/ktv-route/start", {
       method: "POST",
@@ -1064,8 +1071,13 @@ document.getElementById("ktvStartBtn").addEventListener("click", async () => {
       }),
     });
     await pollKtvStatus();
+    document.getElementById("ktvVerifyInfo").textContent = `Streaming active (singing_id=${res.status.singing_id}, scheme=${res.status.apub_scheme})`;
     showToast(`KTV Route active (singing_id=${res.status.singing_id})`);
   } catch (err) {
+    btn.disabled = false;
+    document.getElementById("ktvVerifyInfo").textContent = `Start failed: ${err.message}`;
+    const logs = document.getElementById("ktvLogs");
+    if (logs) logs.textContent = `ERROR: ${err.message}\n` + logs.textContent;
     showToast(err.message, true);
   }
 });

@@ -282,10 +282,16 @@ input:focus, select:focus { outline: 1px solid var(--accent); border-color: var(
 .feed-line .who { color: #93c5fd; font-weight: 600; }
 
 .toast {
-  margin-bottom: 12px;
-  padding: 10px 14px;
-  border-radius: 8px;
+  position: fixed;
+  top: 14px;
+  right: 16px;
+  left: auto;
+  max-width: min(460px, calc(100vw - 32px));
+  z-index: 9999;
+  padding: 11px 16px;
+  border-radius: 10px;
   font-size: 0.86rem;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
   background: #1e293b;
   border: 1px solid var(--accent);
   overflow-wrap: anywhere;
