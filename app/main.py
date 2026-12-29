@@ -23,10 +23,12 @@ from pydantic import BaseModel, Field
 
 from .auth import SessionStore, login_with_email, login_with_tokens, sanitize_account
 from .flavors import FLAVORS, get_flavor
+from .ktv_route import KtvRouteManager
 from .live_client import LiveApiError, LiveClient
 from .live_route import LiveRouteManager
 from .route_acl import (
     BruteForceLimiter,
+    KTV_PIN_MIN_LEN,
     OWNER_KEY_MIN_LEN,
     ROUTE_COOKIE_NAME,
     RouteAccessStore,
@@ -162,6 +164,32 @@ class RouteStartRequest(BaseModel):
     custom_kax_url: str = ""
 
 
+class StudioUnlockRequest(BaseModel):
+    secret: str
+    mode: str = "auto"
+
+
+class KtvVerifyRequest(BaseModel):
+    uid: str
+    flavor: str = "org"
+    room_query: str = ""
+    target_uid: str = ""
+    target_sid: str = ""
+    room_password: str = ""
+
+
+class KtvStartRequest(BaseModel):
+    uid: str
+    flavor: str = "org"
+    room_query: str = ""
+    target_uid: str = ""
+    target_sid: str = ""
+    room_password: str = ""
+    media_mode: str = "audio_file"
+    audio_path: str = ""
+    custom_push_url: str = ""
+
+
 SESSION_COOKIE_NAME = "golive_sid"
 _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 
@@ -174,6 +202,7 @@ class WorkspaceContext:
     store: SessionStore
     manager: BroadcastManager
     route_manager: LiveRouteManager
+    ktv_manager: KtvRouteManager
 
 
 def _load_or_create_secret(data_dir: str, explicit_secret: Optional[str] = None) -> bytes:
@@ -221,7 +250,9 @@ def create_app(
     secret_key: Optional[str] = None,
     live_client_factory=None,
     owner_key: Optional[str] = None,
+    ktv_pin: Optional[str] = None,
     route_manager: Optional[LiveRouteManager] = None,
+    ktv_manager: Optional[KtvRouteManager] = None,
     gateway_factory=None,
 ) -> FastAPI:
     """Create and configure the standalone Go Live FastAPI application."""
@@ -237,6 +268,11 @@ def create_app(
     raw_owner_key = (os.environ.get("GOLIVE_OWNER_KEY", "") if owner_key is None else owner_key).strip()
     owner_configured = len(raw_owner_key) >= OWNER_KEY_MIN_LEN
     expected_owner_fp = owner_key_fingerprint(secret_bytes, raw_owner_key) if owner_configured else ""
+    raw_ktv_pin = (os.environ.get("GOLIVE_KTV_PIN", "") if ktv_pin is None else ktv_pin).strip()
+    ktv_collides = owner_configured and bool(raw_ktv_pin) and secrets.compare_digest(raw_ktv_pin, raw_owner_key)
+    ktv_pin_configured = len(raw_ktv_pin) >= KTV_PIN_MIN_LEN and not ktv_collides
+    expected_ktv_fp = owner_key_fingerprint(secret_bytes, f"ktv:{raw_ktv_pin}") if ktv_pin_configured else ""
+    studio_gate_active = multi_user or owner_configured or bool(raw_ktv_pin)
     route_acl = RouteAccessStore(os.path.join(resolved_data_dir, "route_acl.json"))
     route_limiter = BruteForceLimiter()
     request_limiter = BruteForceLimiter(max_failures=3, window_sec=600, lockout_sec=300)
@@ -252,12 +288,14 @@ def create_app(
             yield
         finally:
             if single_ctx is not None:
+                single_ctx.ktv_manager.stop(reason="Server shutting down")
                 single_ctx.route_manager.stop(reason="Server shutting down")
                 single_ctx.manager.stop()
             else:
                 with workspaces_lock:
                     snapshot = list(workspaces.values())
                 for ctx_item in snapshot:
+                    ctx_item.ktv_manager.stop(reason="Server shutting down")
                     ctx_item.route_manager.stop(reason="Server shutting down")
                     ctx_item.manager.stop()
 
@@ -272,14 +310,17 @@ def create_app(
         single_store = session_store or SessionStore(os.path.join(resolved_data_dir, "sessions.json"))
         single_manager = broadcast_manager or BroadcastManager(live_client=client)
         single_route = route_manager or LiveRouteManager(live_client=client, gateway_factory=gateway_factory)
-        single_ctx = WorkspaceContext("default", single_store, single_manager, single_route)
+        single_ktv = ktv_manager or KtvRouteManager(live_client=client, gateway_factory=gateway_factory)
+        single_ctx = WorkspaceContext("default", single_store, single_manager, single_route, single_ktv)
         app.state.store = single_store
         app.state.manager = single_manager
         app.state.route_manager = single_route
+        app.state.ktv_manager = single_ktv
     else:
         app.state.store = None
         app.state.manager = None
         app.state.route_manager = None
+        app.state.ktv_manager = None
 
     def _get_workspace_for_id(wid: str) -> WorkspaceContext:
         if single_ctx is not None:
@@ -293,6 +334,7 @@ def create_app(
                         for k, v in workspaces.items()
                         if v.manager.state == "idle"
                         and v.route_manager.state == "idle"
+                        and v.ktv_manager.state == "idle"
                         and not v.store.list_public()
                     ]
                     for k in idle_keys[:100]:
@@ -304,6 +346,7 @@ def create_app(
                     store=SessionStore(os.path.join(ws_dir, "sessions.json")),
                     manager=BroadcastManager(live_client=ws_client),
                     route_manager=LiveRouteManager(live_client=ws_client, gateway_factory=gateway_factory),
+                    ktv_manager=KtvRouteManager(live_client=ws_client, gateway_factory=gateway_factory),
                 )
                 workspaces[wid] = ctx
             return ctx
@@ -449,6 +492,7 @@ def create_app(
     @app.post("/api/live/pre")
     def live_prepare(request: Request, body: PrepareRequest):
         ctx = _ctx(request)
+        _require_live_access(request, ctx)
         acc = _require_account(ctx, body.uid)
         try:
             get_flavor(body.flavor)
@@ -468,6 +512,7 @@ def create_app(
     @app.get("/api/live/sdk-conf")
     def live_sdk_conf(request: Request, uid: str, flavor: str = "org"):
         ctx = _ctx(request)
+        _require_live_access(request, ctx)
         acc = _require_account(ctx, uid)
         try:
             conf = ctx.manager.live_client.get_sdk_conf(acc, flavor)
@@ -478,6 +523,7 @@ def create_app(
     @app.post("/api/live/rtc-token")
     def live_rtc_token(request: Request, body: RtcTokenRequestModel):
         ctx = _ctx(request)
+        _require_live_access(request, ctx)
         acc = _require_account(ctx, body.uid)
         try:
             tokens = ctx.manager.live_client.get_rtc_tokens(acc, body.flavor, body.room_id, body.scenes)
@@ -488,6 +534,7 @@ def create_app(
     @app.post("/api/live/start")
     def live_start(request: Request, body: StartLiveRequest):
         ctx = _ctx(request)
+        _require_live_access(request, ctx)
         acc = _require_account(ctx, body.uid)
         try:
             status = ctx.manager.start(
@@ -516,29 +563,38 @@ def create_app(
 
     @app.post("/api/live/alive")
     def live_alive(request: Request):
+        ctx = _ctx(request)
+        _require_live_access(request, ctx)
         try:
-            return _ctx(request).manager.ping_alive()
+            return ctx.manager.ping_alive()
         except (LiveApiError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/live/stop")
     def live_stop(request: Request, body: StopLiveRequest):
-        return _ctx(request).manager.stop(is_send_msg=body.is_send_msg)
+        ctx = _ctx(request)
+        _require_live_access(request, ctx)
+        return ctx.manager.stop(is_send_msg=body.is_send_msg)
 
     @app.post("/api/live/chat")
     def live_chat(request: Request, body: ChatRequest):
+        ctx = _ctx(request)
+        _require_live_access(request, ctx)
         try:
-            return _ctx(request).manager.send_chat(body.text)
+            return ctx.manager.send_chat(body.text)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/live/status")
     def live_status(request: Request):
-        return _ctx(request).manager.status()
+        ctx = _ctx(request)
+        _require_live_access(request, ctx)
+        return ctx.manager.status()
 
     @app.get("/api/live/verify")
     def live_verify(request: Request, uid: str, flavor: str = "org", target_uid: Optional[int] = None):
         ctx = _ctx(request)
+        _require_live_access(request, ctx)
         acc = _require_account(ctx, uid)
         try:
             return {"success": True, "live": ctx.manager.live_client.get_live_status(acc, flavor, user_id=target_uid)}
@@ -582,13 +638,56 @@ def create_app(
         cookie_val = request.cookies.get(ROUTE_COOKIE_NAME)
         parsed = verify_route_cookie(cookie_val, secret_bytes, ctx.workspace_id)
         if parsed:
-            grant = route_acl.get_active_grant(parsed["grant_id"], ctx.workspace_id, expected_owner_fp)
+            grant = route_acl.get_active_grant(
+                parsed["grant_id"],
+                ctx.workspace_id,
+                expected_owner_fp=expected_owner_fp,
+                expected_ktv_fp=expected_ktv_fp,
+            )
             if grant:
                 return grant, False
         approved = route_acl.find_active_grant_for_workspace(ctx.workspace_id, expected_owner_fp)
         if approved:
             return approved, True
         return None, False
+
+    def _scope_for_grant(grant: Optional[Dict[str, Any]]) -> str:
+        if not grant:
+            return "locked"
+        role = grant.get("role")
+        if role == "owner":
+            return "live_full"
+        if role == "ktv_only":
+            return "ktv_only"
+        if role == "user":
+            return "live_route"
+        return "locked"
+
+    def _require_live_access(request: Request, ctx: WorkspaceContext) -> Optional[Dict[str, Any]]:
+        if not studio_gate_active:
+            return None
+        if request.method.upper() != "GET":
+            _verify_same_origin(request)
+        grant, _ = _resolve_route_grant(request, ctx)
+        if not grant or grant.get("role") != "owner":
+            raise HTTPException(
+                status_code=403,
+                detail="Live Studio locked. Enter the Live Password to access Live features.",
+            )
+        return grant
+
+    def _require_ktv_access(request: Request, ctx: WorkspaceContext) -> Optional[Dict[str, Any]]:
+        if not studio_gate_active:
+            return None
+        if request.method.upper() != "GET":
+            _verify_same_origin(request)
+        grant, _ = _resolve_route_grant(request, ctx)
+        if not grant or grant.get("role") not in ("ktv_only", "owner"):
+            raise HTTPException(
+                status_code=403,
+                detail="KTV Route locked. Enter the KTV PIN or Live Password to unlock.",
+            )
+        return grant
 
     def _set_route_cookie(request: Request, response: Response, grant: Dict[str, Any]) -> None:
         token = sign_route_cookie(
@@ -613,7 +712,7 @@ def create_app(
         if request.method.upper() != "GET":
             _verify_same_origin(request)
         grant, _ = _resolve_route_grant(request, ctx)
-        if not grant:
+        if not grant or grant.get("role") not in ("owner", "user"):
             raise HTTPException(status_code=403, detail="Live Route permission required. Ask the owner for access.")
         if require_owner and grant.get("role") != "owner":
             raise HTTPException(status_code=403, detail="Owner authorization required.")
@@ -623,11 +722,13 @@ def create_app(
         if single_ctx is not None:
             if wid == single_ctx.workspace_id:
                 single_ctx.route_manager.stop(reason=reason)
+                single_ctx.ktv_manager.stop(reason=reason)
             return
         with workspaces_lock:
             ctx_item = workspaces.get(wid)
         if ctx_item is not None:
             ctx_item.route_manager.stop(reason=reason)
+            ctx_item.ktv_manager.stop(reason=reason)
 
     def _validate_route_media(
         media_mode: str,
@@ -907,6 +1008,197 @@ def create_app(
         _require_route_grant(request, ctx)
         return ctx.route_manager.status()
 
+    @app.get("/api/studio/auth/state")
+    def studio_auth_state(request: Request, response: Response):
+        ctx = _ctx(request)
+        grant, should_cookie = _resolve_route_grant(request, ctx)
+        if grant and should_cookie:
+            _set_route_cookie(request, response, grant)
+        scope = _scope_for_grant(grant)
+        if not studio_gate_active:
+            scope = "live_full"
+        return {
+            "authorized": scope != "locked",
+            "scope": scope,
+            "role": grant["role"] if grant else None,
+            "ktv_pin_configured": ktv_pin_configured,
+            "owner_configured": owner_configured,
+            "ktv_pin_collision": ktv_collides,
+            "gate_active": studio_gate_active,
+            "workspace_tag": workspace_tag(secret_bytes, ctx.workspace_id),
+            "expires_at": int(grant.get("expires_at") or 0) if grant else 0,
+        }
+
+    @app.post("/api/studio/auth/unlock")
+    def studio_auth_unlock(request: Request, response: Response, body: StudioUnlockRequest):
+        _verify_same_origin(request)
+        ctx = _ctx(request)
+        if ktv_collides:
+            raise HTTPException(
+                status_code=503,
+                detail="Server misconfigured: GOLIVE_KTV_PIN and GOLIVE_OWNER_KEY must not match.",
+            )
+        mode = (body.mode or "auto").strip().lower()
+        if mode not in ("auto", "ktv_pin", "live_password"):
+            raise HTTPException(status_code=400, detail="Invalid unlock mode.")
+
+        keys = _limiter_keys(request, ctx.workspace_id, "studio_unlock")
+        allowed, wait_sec = route_limiter.check(keys)
+        if not allowed:
+            raise HTTPException(status_code=429, detail=f"Too many invalid PIN/password attempts. Retry in {wait_sec}s.")
+
+        submitted = (body.secret or "").strip()
+        if not submitted or len(submitted) > 256:
+            lock_sec = route_limiter.record_failure(keys)
+            msg = f"Invalid PIN/Password. Locked for {lock_sec}s." if lock_sec else "Invalid PIN or Live Password."
+            raise HTTPException(status_code=403, detail=msg)
+
+        if mode == "ktv_pin" and not ktv_pin_configured:
+            raise HTTPException(status_code=503, detail="KTV PIN is not configured (set GOLIVE_KTV_PIN >= 4 chars).")
+        if mode == "live_password" and not owner_configured:
+            raise HTTPException(status_code=503, detail="Live Password is not configured (set GOLIVE_OWNER_KEY >= 8 chars).")
+        if mode == "auto" and not ktv_pin_configured and not owner_configured:
+            raise HTTPException(
+                status_code=503,
+                detail="Neither GOLIVE_KTV_PIN nor GOLIVE_OWNER_KEY is configured on this server.",
+            )
+
+        matched_owner = owner_configured and secrets.compare_digest(submitted, raw_owner_key)
+        matched_ktv = ktv_pin_configured and secrets.compare_digest(submitted, raw_ktv_pin)
+
+        if mode == "live_password" and matched_owner:
+            chosen_role = "owner"
+        elif mode == "ktv_pin" and matched_ktv:
+            chosen_role = "ktv_only"
+        elif mode == "auto" and matched_owner:
+            chosen_role = "owner"
+        elif mode == "auto" and matched_ktv:
+            chosen_role = "ktv_only"
+        else:
+            lock_sec = route_limiter.record_failure(keys)
+            msg = f"Invalid PIN or Live Password. Locked for {lock_sec}s." if lock_sec else "Invalid PIN or Live Password."
+            raise HTTPException(status_code=403, detail=msg)
+
+        route_limiter.clear(keys)
+        if chosen_role == "owner":
+            grant = route_acl.create_grant(
+                workspace_id=ctx.workspace_id,
+                role="owner",
+                label="Live Studio Owner",
+                ttl_seconds=24 * 3600,
+                owner_key_fp=expected_owner_fp,
+            )
+            scope = "live_full"
+        else:
+            ctx.manager.stop()
+            ctx.route_manager.stop(reason="Switched to KTV PIN session")
+            grant = route_acl.create_grant(
+                workspace_id=ctx.workspace_id,
+                role="ktv_only",
+                label="KTV PIN Session",
+                ttl_seconds=12 * 3600,
+                owner_key_fp=expected_ktv_fp,
+            )
+            scope = "ktv_only"
+
+        _set_route_cookie(request, response, grant)
+        return {
+            "authorized": True,
+            "role": grant["role"],
+            "scope": scope,
+            "expires_at": grant["expires_at"],
+        }
+
+    @app.post("/api/studio/auth/logout")
+    def studio_auth_logout(request: Request, response: Response):
+        _verify_same_origin(request)
+        ctx = _ctx(request)
+        grant, _ = _resolve_route_grant(request, ctx)
+        ctx.ktv_manager.stop(reason="Locked / signed out")
+        ctx.route_manager.stop(reason="Locked / signed out")
+        ctx.manager.stop()
+        if grant:
+            route_acl.revoke_grant(grant["grant_id"])
+        response.delete_cookie(ROUTE_COOKIE_NAME)
+        return {"authorized": False, "scope": "locked"}
+
+    def _validate_ktv_audio(media_mode: str, audio_path: str, custom_push_url: str, grant: Optional[Dict[str, Any]]) -> tuple[str, str]:
+        mode = (media_mode or "audio_file").strip().lower()
+        clean_audio = str(audio_path or "").strip()
+        clean_custom = str(custom_push_url or "").strip()
+        is_owner = (grant is None) or (grant.get("role") == "owner")
+        if clean_custom and not is_owner:
+            raise HTTPException(status_code=403, detail="Custom RTMP push URL is restricted to Live Password (Owner).")
+        if mode == "stream_url":
+            low = clean_audio.lower()
+            if not low.startswith(("http://", "https://", "rtmp://", "rtmps://")):
+                raise HTTPException(status_code=400, detail="Stream URL must start with http://, https://, rtmp://, or rtmps://")
+            return clean_audio, clean_custom
+        if mode == "audio_file" and clean_audio:
+            candidate = os.path.realpath(
+                clean_audio if os.path.isabs(clean_audio) else os.path.join(resolved_media_dir, os.path.basename(clean_audio))
+            )
+            try:
+                common = os.path.commonpath([resolved_media_dir, candidate])
+            except ValueError:
+                common = ""
+            if not is_owner and (common != resolved_media_dir or not os.path.isfile(candidate)):
+                raise HTTPException(status_code=403, detail="KTV PIN sessions may only use uploaded audio files.")
+            return candidate, clean_custom
+        return clean_audio, clean_custom
+
+    @app.post("/api/ktv-route/verify")
+    def ktv_route_verify(request: Request, body: KtvVerifyRequest):
+        ctx = _ctx(request)
+        _require_ktv_access(request, ctx)
+        acc = _require_account(ctx, body.uid)
+        try:
+            info = ctx.ktv_manager.resolve_and_verify(
+                source_account=acc,
+                flavor_key=body.flavor,
+                room_query=body.room_query,
+                target_uid=body.target_uid,
+                target_sid=body.target_sid,
+                room_password=body.room_password,
+            )
+            return {"success": True, "ktv": info}
+        except (LiveApiError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/ktv-route/start")
+    def ktv_route_start(request: Request, body: KtvStartRequest):
+        ctx = _ctx(request)
+        grant = _require_ktv_access(request, ctx)
+        acc = _require_account(ctx, body.uid)
+        aud_path, custom_url = _validate_ktv_audio(body.media_mode, body.audio_path, body.custom_push_url, grant)
+        try:
+            st = ctx.ktv_manager.start(
+                source_account=acc,
+                flavor_key=body.flavor,
+                room_query=body.room_query,
+                target_uid=body.target_uid,
+                target_sid=body.target_sid,
+                room_password=body.room_password,
+                media_mode=body.media_mode,
+                audio_path=aud_path,
+                custom_push_url=custom_url,
+            )
+            return {"success": True, "status": st}
+        except (LiveApiError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/ktv-route/stop")
+    def ktv_route_stop(request: Request):
+        ctx = _ctx(request)
+        _require_ktv_access(request, ctx)
+        return ctx.ktv_manager.stop(reason="Stopped by user")
+
+    @app.get("/api/ktv-route/status")
+    def ktv_route_status(request: Request):
+        ctx = _ctx(request)
+        _require_ktv_access(request, ctx)
+        return ctx.ktv_manager.status()
+
     def _safe_media_path(filename: str) -> str:
         clean_name = os.path.basename(filename or "")
         target = os.path.abspath(os.path.join(resolved_media_dir, clean_name))
@@ -938,12 +1230,16 @@ def create_app(
         return {"files": items}
 
     @app.post("/api/media/upload")
-    async def upload_media_file(file: UploadFile = File(...)):
+    async def upload_media_file(request: Request, file: UploadFile = File(...)):
+        ctx = _ctx(request)
+        grant, _ = _resolve_route_grant(request, ctx)
         safe_name = _sanitize_filename(file.filename or "video.mp4")
         stem, ext = os.path.splitext(safe_name)
         kind = _classify_media_kind(ext)
         if kind == "other":
             raise HTTPException(status_code=400, detail=f"Unsupported file extension '{ext}'. Upload a video, image, or audio file.")
+        if grant and grant.get("role") == "ktv_only" and kind != "audio":
+            raise HTTPException(status_code=403, detail="KTV PIN sessions may only upload audio files (.mp3, .m4a, .aac, .wav, .ogg, .flac).")
 
         unique_name = f"{stem}_{uuid.uuid4().hex[:6]}{ext.lower()}"
         dest = _safe_media_path(unique_name)

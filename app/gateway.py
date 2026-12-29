@@ -15,6 +15,11 @@ MAGIC = 0x57A73A13
 MAX_FRAME = 4 * 1024 * 1024
 LOGIN, GATEWAY_PING = 0x01000102, 0x01000101
 JOIN, LEAVE, HEARTBEAT, CHAT = 0x02000101, 0x02000102, 0x02000103, 0x02000109
+KTV_JOIN_QUEUE = 0x02000104
+KTV_GET_QUEUE = 0x02000105
+KTV_QUIT_QUEUE = 0x02000106
+KTV_UPDATE_SINGER = 0x02000107
+KTV_GET_STREAM_INFO = 0x02000114
 MSG_TYPE_CHAT = 0
 MSG_TYPE_COMMON = 4
 LIVE_COMMON_STREAM_INFO_CHANGE = 15
@@ -163,6 +168,59 @@ def stream_info_change_request(token: bytes, wrap_json: str, nickname: str, room
     return room_request(token, room_type=room_type) + blob(4, message) + blob(5, nickname)
 
 
+def ktv_stream_info_request(room_id: int) -> bytes:
+    """Build GetSingerStreamInfoReq (opcode 0x02000114, ignoreRoomToken=true)."""
+    return blob(1, b"") + integer(2, int(room_id))
+
+
+def parse_ktv_singer(raw: bytes) -> Dict[str, Any]:
+    """Decode KTV Singer protobuf message (uid, song_id, status, singing_id, apub/aply)."""
+    import json as _json
+
+    f = fields(raw) if raw else {}
+    uid = int(first(f, 1, 0) or 0)
+    song_id = int(first(f, 2, 0) or 0)
+    duration = int(first(f, 4, 0) or 0)
+    current_time = int(first(f, 5, 0) or 0)
+    status = int(first(f, 6, 0) or 0)
+    singing_id = int(first(f, 7, 0) or 0)
+    stream_type = int(first(f, 10, 0) or 0)
+    song_start_time = int(first(f, 18, 0) or 0)
+    sing_prepare_time = int(first(f, 19, 0) or 0)
+
+    ext_bytes = first(f, 9, b"")
+    ext_fields = fields(ext_bytes) if isinstance(ext_bytes, (bytes, bytearray)) and ext_bytes else {}
+    stream_info_raw = first(ext_fields, 5, b"")
+    stream_info_str = stream_info_raw.decode("utf-8", errors="replace") if isinstance(stream_info_raw, (bytes, bytearray)) else str(stream_info_raw or "")
+
+    apub = ""
+    aply = ""
+    if stream_info_str.strip().startswith("{"):
+        try:
+            parsed = _json.loads(stream_info_str)
+            if isinstance(parsed, dict):
+                apub = str(parsed.get("apub") or "").strip()
+                aply = str(parsed.get("aply") or "").strip()
+        except Exception:
+            pass
+
+    return {
+        "uid": str(uid) if uid > 0 else "",
+        "song_id": song_id,
+        "duration_sec": duration,
+        "current_time_sec": current_time,
+        "status": status,
+        "singing_id": singing_id,
+        "stream_type": stream_type,
+        "song_start_time": song_start_time,
+        "sing_prepare_time": sing_prepare_time,
+        "apub": apub,
+        "aply": aply,
+        "has_apub": bool(apub),
+        "has_aply": bool(aply),
+    }
+
+
 def parse_chat_event(payload: bytes) -> Optional[Dict[str, Any]]:
     command = fields(payload)
     message = fields(first(command, 4, b""))
@@ -233,6 +291,7 @@ class LiveGatewayClient:
         stream_type: str = "zego",
         room_type: int = ROOM_TYPE_LIVE,
         owner_uid: Optional[int] = None,
+        password: str = "",
     ) -> Dict[str, Any]:
         self.disconnect()
         host, port = parse_host_port(room_addr)
@@ -259,6 +318,7 @@ class LiveGatewayClient:
                         ready,
                         result_box,
                         owner_uid=int(owner_uid) if owner_uid is not None else None,
+                        password=password or "",
                     )
                 )
             finally:
@@ -291,6 +351,7 @@ class LiveGatewayClient:
         ready: threading.Event,
         result_box: Dict[str, Any],
         owner_uid: Optional[int] = None,
+        password: str = "",
     ) -> None:
         self._uid = int(account["uid"])
         self._nickname = str(account.get("nickname") or f"User {self._uid}")
@@ -321,18 +382,20 @@ class LiveGatewayClient:
             await self._request(LOGIN, login_payload)
 
             join_channel = str(self._uid) if owner_uid is not None else str(target_id)
+            mode_tag = "voicechat" if room_type == ROOM_TYPE_KTV else "live"
+            source_tag = "native_my-rooms" if room_type == ROOM_TYPE_KTV else "native_live"
             join_payload = (
                 blob(1, base_req)
                 + integer(2, target_id)
-                + blob(3, "")
+                + blob(3, password or "")
                 + blob(4, self._nickname)
                 + blob(5, ver_name)
                 + blob(6, app_name)
                 + blob(7, "android")
                 + blob(9, stream_type or "zego")
-                + blob(10, "live")
+                + blob(10, mode_tag)
                 + blob(11, join_channel)
-                + blob(12, "native_live")
+                + blob(12, source_tag)
                 + blob(16, blob(1, device) + blob(2, country) + blob(3, "SM-M325F"))
             )
             if owner_uid is not None:
@@ -488,6 +551,36 @@ class LiveGatewayClient:
         fut.result(timeout=8)
         self._add_event("stream_switch", uid=str(self._uid), peer=peer)
         return {"sent": True, "creator_peer_info": peer}
+
+    def get_ktv_stream_info(self, room_id: int) -> Dict[str, Any]:
+        """Query KTV_GET_STREAM_INFO (0x02000114) on an active gateway connection."""
+        loop = self._loop
+        if not loop or loop.is_closed() or self.state != "joined":
+            raise ValueError("Gateway is not connected to a room.")
+        fut = asyncio.run_coroutine_threadsafe(
+            self._request(KTV_GET_STREAM_INFO, ktv_stream_info_request(int(room_id)), timeout=8),
+            loop,
+        )
+        resp_fields = fut.result(timeout=9)
+        singer_raw = first(resp_fields, 6, b"")
+        return parse_ktv_singer(singer_raw if isinstance(singer_raw, (bytes, bytearray)) else b"")
+
+    def get_ktv_queue(self) -> Dict[str, Any]:
+        """Fetch current KTV singing queue snapshot (0x02000105)."""
+        loop = self._loop
+        if not loop or loop.is_closed() or self.state != "joined" or not self._token:
+            raise ValueError("Gateway is not joined to a KTV room.")
+        fut = asyncio.run_coroutine_threadsafe(
+            self._request(KTV_GET_QUEUE, room_request(self._token, room_type=self._room_type), timeout=8),
+            loop,
+        )
+        resp_fields = fut.result(timeout=9)
+        singer_raw = first(resp_fields, 3, b"")
+        entries = resp_fields.get(2, [])
+        return {
+            "singer": parse_ktv_singer(singer_raw if isinstance(singer_raw, (bytes, bytearray)) else b""),
+            "queue_count": len(entries),
+        }
 
     def disconnect(self) -> None:
         loop = self._loop

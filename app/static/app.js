@@ -6,6 +6,7 @@ const state = {
   ffmpegAvailable: false,
   prepared: null,
   mediaFiles: [],
+  studioAuth: { authorized: false, scope: "locked", role: null, ktv_pin_configured: false, owner_configured: false },
   routeAuth: { authorized: false, role: null, owner_configured: false },
 };
 
@@ -202,6 +203,32 @@ async function loadMediaFiles(selectPath = "") {
       }
     }
   }
+
+  const ktvSel = document.getElementById("ktvSavedAudioSelect");
+  if (ktvSel) {
+    const prevKtv = ktvSel.value;
+    ktvSel.innerHTML = "";
+    const defKtv = document.createElement("option");
+    defKtv.value = "";
+    const audioFiles = state.mediaFiles.filter((f) => f.kind === "audio" || f.kind === "video");
+    defKtv.textContent = audioFiles.length
+      ? `-- Choose from ${audioFiles.length} uploaded audio/media file(s) --`
+      : "-- Upload an MP3/M4A/WAV above --";
+    ktvSel.appendChild(defKtv);
+    for (const f of audioFiles) {
+      const opt = document.createElement("option");
+      opt.value = f.path;
+      const mb = (f.size / (1024 * 1024)).toFixed(1);
+      opt.textContent = `[${f.kind}] ${f.name} (${mb} MB)`;
+      ktvSel.appendChild(opt);
+    }
+    if (prevKtv && audioFiles.some((f) => f.path === prevKtv)) {
+      ktvSel.value = prevKtv;
+    } else if (selectPath && audioFiles.some((f) => f.path === selectPath)) {
+      ktvSel.value = selectPath;
+      document.getElementById("ktvAudioPath").value = selectPath;
+    }
+  }
 }
 
 async function loadAccounts() {
@@ -241,6 +268,7 @@ function applyPrepared(pre) {
 }
 
 async function pollStatus() {
+  if (!state.studioAuth || state.studioAuth.scope !== "live_full") return;
   try {
     const st = await api("/api/live/status");
     const badge = document.getElementById("liveBadge");
@@ -486,13 +514,101 @@ document.getElementById("copyPeerBtn").addEventListener("click", () => {
   navigator.clipboard.writeText(val).then(() => showToast("Copied creatorPeerInfo URL"));
 });
 
+function applyStudioScope(auth) {
+  state.studioAuth = auth;
+  const scope = auth.scope || "locked";
+  const isLocked = scope === "locked";
+  const isKtvOnly = scope === "ktv_only";
+  const isLiveFull = scope === "live_full";
+  const isLiveRouteOnly = scope === "live_route";
+
+  document.getElementById("studioWsTag").textContent = auth.workspace_tag || "-";
+  const hint = document.getElementById("studioGateHint");
+  if (auth.ktv_pin_collision) {
+    hint.textContent = "Server misconfigured: GOLIVE_KTV_PIN and GOLIVE_OWNER_KEY must be different.";
+  } else if (!auth.ktv_pin_configured && !auth.owner_configured) {
+    hint.innerHTML = "Configure <code>GOLIVE_KTV_PIN</code> (KTV only) and <code>GOLIVE_OWNER_KEY</code> (Live Password) on the server.";
+  }
+
+  document.getElementById("studioGatePanel").classList.toggle("hidden", !isLocked);
+  document.getElementById("studioLogoutBtn").classList.toggle("hidden", isLocked);
+  document.getElementById("mobileNav").classList.toggle("hidden", isLocked);
+  document.getElementById("studioMainGrid").classList.toggle("hidden", isLocked);
+
+  document.getElementById("sec-setup").classList.toggle("hidden", !isLiveFull);
+  document.getElementById("sec-monitor").classList.toggle("hidden", !isLiveFull);
+  document.getElementById("sec-route").classList.toggle("hidden", !(isLiveFull || isLiveRouteOnly));
+  document.getElementById("sec-ktv-route").classList.toggle("hidden", !(isKtvOnly || isLiveFull));
+
+  document.getElementById("navSetup").classList.toggle("hidden", !isLiveFull);
+  document.getElementById("navMonitor").classList.toggle("hidden", !isLiveFull);
+  document.getElementById("navLiveRoute").classList.toggle("hidden", !(isLiveFull || isLiveRouteOnly));
+  document.getElementById("navKtvRoute").classList.toggle("hidden", !(isKtvOnly || isLiveFull));
+
+  const mainGrid = document.getElementById("studioMainGrid");
+  mainGrid.style.gridTemplateColumns = isLiveFull ? "" : "minmax(0, 1fr)";
+
+  const ktvBadge = document.getElementById("ktvModeBadge");
+  if (ktvBadge) ktvBadge.textContent = isKtvOnly ? "KTV PIN ONLY (NO LIVE)" : "KTV + LIVE OWNER";
+
+  const liveBadge = document.getElementById("liveBadge");
+  if (isLocked) {
+    liveBadge.textContent = "LOCKED";
+    liveBadge.className = "status-pill";
+  } else if (isKtvOnly) {
+    liveBadge.textContent = "KTV ROUTE";
+    liveBadge.className = "status-pill unlocked";
+  } else if (isLiveRouteOnly) {
+    liveBadge.textContent = "LIVE ROUTE";
+    liveBadge.className = "status-pill unlocked";
+  }
+}
+
+async function refreshStudioAuth() {
+  const auth = await api("/api/studio/auth/state");
+  applyStudioScope(auth);
+  return auth;
+}
+
+function updateKtvMediaInputs() {
+  const el = document.getElementById("ktvMediaMode");
+  if (!el) return;
+  const mode = el.value;
+  document.getElementById("ktvAudioPathWrap").classList.toggle("hidden", mode === "test_tone");
+}
+
+async function pollKtvStatus() {
+  if (!state.studioAuth || !["ktv_only", "live_full"].includes(state.studioAuth.scope)) return;
+  try {
+    const st = await api("/api/ktv-route/status");
+    const routing = st.state === "routing";
+    document.getElementById("ktvStatState").textContent = st.state || "idle";
+    document.getElementById("ktvStatUptime").textContent = `${st.uptime_sec || 0}s`;
+    document.getElementById("ktvStatSingingId").textContent = st.singing_id ? String(st.singing_id) : "-";
+    document.getElementById("ktvStatScheme").textContent = st.apub_scheme || "-";
+    document.getElementById("ktvStartBtn").disabled = routing;
+    document.getElementById("ktvStopBtn").disabled = !routing;
+
+    const logs = document.getElementById("ktvLogs");
+    logs.textContent = (st.logs || []).join("\n");
+    logs.scrollTop = logs.scrollHeight;
+  } catch (err) {
+    if (String(err.message || "").includes("403")) {
+      await refreshStudioAuth();
+    }
+  }
+}
+
 (async () => {
   updateMediaInputs();
   updateRouteMediaInputs();
+  updateKtvMediaInputs();
+  await refreshStudioAuth();
   await Promise.all([loadFlavors(), loadAccounts(), loadMediaFiles(), refreshRouteAuth()]);
-  await Promise.all([pollStatus(), pollRouteStatus()]);
+  await Promise.all([pollStatus(), pollRouteStatus(), pollKtvStatus()]);
   setInterval(pollStatus, 2000);
   setInterval(pollRouteStatus, 3000);
+  setInterval(pollKtvStatus, 2000);
 })();
 
 function formatExpiry(ts) {
@@ -512,6 +628,7 @@ function updateRouteMediaInputs() {
 }
 
 async function refreshRouteAuth() {
+  if (!state.studioAuth || !["live_full", "live_route"].includes(state.studioAuth.scope)) return;
   try {
     const auth = await api("/api/live-route/auth/state");
     state.routeAuth = auth;
@@ -560,6 +677,7 @@ async function refreshRouteAuth() {
 }
 
 async function pollRouteStatus() {
+  if (!state.studioAuth || !["live_full", "live_route"].includes(state.studioAuth.scope)) return;
   if (!state.routeAuth || !state.routeAuth.authorized) return;
   try {
     const st = await api("/api/live-route/status");
@@ -827,6 +945,136 @@ document.getElementById("routeStopBtn").addEventListener("click", async () => {
     await api("/api/live-route/stop", { method: "POST" });
     await pollRouteStatus();
     showToast("Live Route stopped and Target B restored.");
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+document.getElementById("studioUnlockForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const input = document.getElementById("studioSecretInput");
+  const secret = input.value;
+  input.value = "";
+  try {
+    const res = await api("/api/studio/auth/unlock", {
+      method: "POST",
+      body: JSON.stringify({ secret, mode: "auto" }),
+    });
+    await refreshStudioAuth();
+    await Promise.all([refreshRouteAuth(), pollStatus(), pollRouteStatus(), pollKtvStatus()]);
+    showToast(res.scope === "ktv_only" ? "KTV PIN accepted — KTV Route unlocked." : "Live Password accepted — Full Live Studio unlocked.");
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+document.getElementById("gateInviteForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const input = document.getElementById("gateInviteInput");
+  const code = input.value;
+  input.value = "";
+  try {
+    await api("/api/live-route/auth/redeem", { method: "POST", body: JSON.stringify({ code }) });
+    await refreshStudioAuth();
+    await refreshRouteAuth();
+    await pollRouteStatus();
+    showToast("Guest Live Route pass accepted.");
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+document.getElementById("studioLogoutBtn").addEventListener("click", async () => {
+  try {
+    await api("/api/studio/auth/logout", { method: "POST" });
+    await refreshStudioAuth();
+    showToast("Studio locked.");
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+document.getElementById("ktvMediaMode").addEventListener("change", updateKtvMediaInputs);
+
+document.getElementById("ktvSavedAudioSelect").addEventListener("change", (e) => {
+  if (e.target.value) {
+    document.getElementById("ktvAudioPath").value = e.target.value;
+  }
+});
+
+document.getElementById("ktvAudioFileInput").addEventListener("change", async (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  const st = document.getElementById("ktvUploadStatus");
+  st.textContent = "Uploading audio...";
+  const fd = new FormData();
+  fd.append("file", file);
+  try {
+    const res = await fetch("/api/media/upload", { method: "POST", credentials: "same-origin", body: fd });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `Upload failed HTTP ${res.status}`);
+    await loadMediaFiles(data.file.path);
+    st.textContent = `Uploaded ${data.file.name}`;
+    showToast(`Uploaded ${data.file.name}`);
+  } catch (err) {
+    st.textContent = err.message;
+    showToast(err.message, true);
+  }
+});
+
+document.getElementById("ktvVerifyBtn").addEventListener("click", async () => {
+  if (!state.selectedUid) return showToast("Select Account A in Section 1 first.", true);
+  try {
+    const res = await api("/api/ktv-route/verify", {
+      method: "POST",
+      body: JSON.stringify({
+        uid: state.selectedUid,
+        flavor: state.selectedFlavor,
+        room_query: document.getElementById("ktvRoomQuery").value,
+        room_password: document.getElementById("ktvRoomPassword").value,
+        target_uid: document.getElementById("ktvTargetUid").value,
+        target_sid: document.getElementById("ktvTargetSid").value,
+      }),
+    });
+    const k = res.ktv;
+    if (k.target_uid) document.getElementById("ktvTargetUid").value = k.target_uid;
+    document.getElementById("ktvVerifyInfo").textContent =
+      `Room ${k.room_id} (${k.room_title}) · Singer UID: ${k.current_singer_uid || "none"} · Status: ${k.status_label} · Singing ID: ${k.singing_id} · Elapsed: ${k.current_time_sec}/${k.duration_sec}s · Stream scheme: ${k.apub_scheme || "none"}`;
+    showToast(`KTV turn checked (${k.status_label})`);
+  } catch (err) {
+    document.getElementById("ktvVerifyInfo").textContent = err.message;
+    showToast(err.message, true);
+  }
+});
+
+document.getElementById("ktvStartBtn").addEventListener("click", async () => {
+  if (!state.selectedUid) return showToast("Select Account A in Section 1 first.", true);
+  try {
+    const res = await api("/api/ktv-route/start", {
+      method: "POST",
+      body: JSON.stringify({
+        uid: state.selectedUid,
+        flavor: state.selectedFlavor,
+        room_query: document.getElementById("ktvRoomQuery").value,
+        room_password: document.getElementById("ktvRoomPassword").value,
+        target_uid: document.getElementById("ktvTargetUid").value,
+        target_sid: document.getElementById("ktvTargetSid").value,
+        media_mode: document.getElementById("ktvMediaMode").value,
+        audio_path: document.getElementById("ktvAudioPath").value,
+      }),
+    });
+    await pollKtvStatus();
+    showToast(`KTV Route active (singing_id=${res.status.singing_id})`);
+  } catch (err) {
+    showToast(err.message, true);
+  }
+});
+
+document.getElementById("ktvStopBtn").addEventListener("click", async () => {
+  try {
+    await api("/api/ktv-route/stop", { method: "POST" });
+    await pollKtvStatus();
+    showToast("KTV Route stopped.");
   } catch (err) {
     showToast(err.message, true);
   }

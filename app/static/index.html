@@ -11,21 +11,58 @@
     <header class="topbar">
       <div class="brand-wrap">
         <h1>StarMaker Go Live Studio</h1>
-        <p class="subtitle">Multi-flavor broadcaster console for StarMaker Org, Lite &amp; Suaraku</p>
+        <p class="subtitle">Multi-flavor broadcaster &amp; KTV studio for StarMaker Org, Lite &amp; Suaraku</p>
       </div>
-      <div class="status-pill" id="liveBadge">IDLE</div>
+      <div class="copy-row">
+        <div class="status-pill" id="liveBadge">LOCKED</div>
+        <button type="button" class="btn ghost small hidden" id="studioLogoutBtn">Lock / Switch PIN</button>
+      </div>
     </header>
 
-    <nav class="mobile-nav" aria-label="Section jump">
-      <a href="#sec-account">1. Account</a>
-      <a href="#sec-setup">2. Broadcast</a>
-      <a href="#sec-monitor">3. Monitor</a>
-      <a href="#sec-route">4. Live Route</a>
+    <nav class="mobile-nav hidden" id="mobileNav" aria-label="Section jump">
+      <a href="#sec-account" id="navAccount">1. Account</a>
+      <a href="#sec-setup" id="navSetup" class="hidden">2. Broadcast</a>
+      <a href="#sec-monitor" id="navMonitor" class="hidden">3. Monitor</a>
+      <a href="#sec-route" id="navLiveRoute" class="hidden">4. Live Route</a>
+      <a href="#sec-ktv-route" id="navKtvRoute" class="hidden">KTV Route</a>
     </nav>
 
     <div id="toast" class="toast hidden"></div>
 
-    <main class="grid">
+    <!-- Fail-Closed Studio Access Gate (Default until KTV PIN or Live Password verified) -->
+    <section class="panel" id="studioGatePanel">
+      <div class="row-between">
+        <div>
+          <h2>Studio Access Gate <span class="badge lock-badge">LOCKED</span></h2>
+          <p class="hint" id="studioGateHint">Enter your <strong>KTV PIN</strong> (opens KTV Route page only — no Live features) or your <strong>Live Password</strong> (unlocks all Live features + KTV Route).</p>
+        </div>
+        <span class="hint">WS: <code id="studioWsTag">-</code></span>
+      </div>
+
+      <div class="route-gate-grid">
+        <div class="gate-card">
+          <h3>PIN / Password Unlock</h3>
+          <form id="studioUnlockForm" class="stack">
+            <label>KTV PIN or Live Password
+              <input type="password" id="studioSecretInput" placeholder="Enter KTV PIN or Live Password" autocomplete="current-password" required />
+            </label>
+            <button type="submit" class="btn go">Unlock</button>
+          </form>
+        </div>
+
+        <div class="gate-card">
+          <h3>Guest Live Route Pass</h3>
+          <form id="gateInviteForm" class="stack">
+            <label>Owner Access Code (optional)
+              <input type="text" id="gateInviteInput" placeholder="SMR-..." autocomplete="off" />
+            </label>
+            <button type="submit" class="btn primary">Redeem Pass</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <main class="grid hidden" id="studioMainGrid">
       <!-- Left Column: Account + Flavor -->
       <section class="panel" id="sec-account">
         <h2>1. Account Sign-In</h2>
@@ -74,7 +111,7 @@
       </section>
 
       <!-- Middle Column: Prepare & Start Broadcast -->
-      <section class="panel" id="sec-setup">
+      <section class="panel hidden" id="sec-setup">
         <div class="row-between">
           <h2>3. Broadcast Setup</h2>
           <button type="button" class="btn secondary small" id="prepareBtn">Prepare (live/pre)</button>
@@ -182,7 +219,7 @@
       </section>
 
       <!-- Right Column: Monitor, RTMP & Room Chat -->
-      <section class="panel panel-monitor" id="sec-monitor">
+      <section class="panel panel-monitor hidden" id="sec-monitor">
         <h2>4. Live Monitor &amp; Room Chat</h2>
         <div class="stats-grid">
           <div class="stat-box">
@@ -230,7 +267,7 @@
     </main>
 
     <!-- Protected Live Route (A -> B) Section -->
-    <section class="panel route-shell" id="sec-route">
+    <section class="panel route-shell hidden" id="sec-route">
       <div class="row-between">
         <div>
           <h2>5. Live Route (A → B) <span class="badge lock-badge" id="routeLockBadge">LOCKED</span></h2>
@@ -409,6 +446,98 @@
               <div id="activeGrantsList" class="accounts-list"></div>
             </div>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- KTV Routing Section (Accessible with KTV PIN OR Live Password; zero Live features in KTV PIN mode) -->
+    <section class="panel route-shell hidden" id="sec-ktv-route">
+      <div class="row-between">
+        <div>
+          <h2>KTV Route (A → B Singing Turn) <span class="badge unlocked" id="ktvModeBadge">KTV ACCESS</span></h2>
+          <p class="hint">Inspect Target B's active KTV singing turn via Gateway (`0x02000114`) without Account B sign-in and push audio when an RTMP turn destination is returned.</p>
+        </div>
+      </div>
+
+      <div class="route-grid">
+        <div class="stack">
+          <h3>KTV Target &amp; Audio Source</h3>
+          <p class="hint">Uses your signed-in Account A in Section 1.</p>
+
+          <div class="two-col">
+            <label>KTV Room ID (or Index ID)
+              <input type="number" id="ktvRoomQuery" placeholder="e.g. 3738917" />
+            </label>
+            <label>Room Password (optional)
+              <input type="password" id="ktvRoomPassword" placeholder="Blank if public" />
+            </label>
+          </div>
+
+          <div class="two-col">
+            <label>Target Singer Public SID (optional)
+              <input type="number" id="ktvTargetSid" placeholder="Public SID" />
+            </label>
+            <label>Target Singer UID (optional)
+              <input type="number" id="ktvTargetUid" placeholder="Blank = current singer" />
+            </label>
+          </div>
+
+          <div class="gallery-box">
+            <div class="row-between">
+              <span class="hint"><strong>KTV Audio Upload</strong> (MP3 / M4A / AAC / WAV)</span>
+              <span id="ktvUploadStatus" class="hint"></span>
+            </div>
+            <div class="copy-row">
+              <input type="file" id="ktvAudioFileInput" accept="audio/*,.mp3,.m4a,.aac,.wav,.ogg,.flac" />
+            </div>
+            <div class="two-col">
+              <label>KTV Audio Mode
+                <select id="ktvMediaMode">
+                  <option value="audio_file" selected>Uploaded Audio File (Loop)</option>
+                  <option value="test_tone">440 Hz Reference Tone (FFmpeg)</option>
+                  <option value="stream_url">External Stream URL</option>
+                </select>
+              </label>
+              <label>Select Uploaded Audio
+                <select id="ktvSavedAudioSelect">
+                  <option value="">-- Select uploaded audio --</option>
+                </select>
+              </label>
+            </div>
+            <label id="ktvAudioPathWrap">Audio File Path / Stream URL
+              <input type="text" id="ktvAudioPath" placeholder="Upload above or paste audio path / URL" />
+            </label>
+          </div>
+
+          <div class="actions-row">
+            <button type="button" class="btn secondary" id="ktvVerifyBtn">Check Active Singer</button>
+            <button type="button" class="btn go" id="ktvStartBtn">Start KTV Route</button>
+            <button type="button" class="btn danger" id="ktvStopBtn" disabled>Stop KTV</button>
+          </div>
+          <p class="hint" id="ktvVerifyInfo"></p>
+        </div>
+
+        <div class="stack">
+          <h3>Active KTV Telemetry</h3>
+          <div class="stats-grid">
+            <div class="stat-box">
+              <span class="stat-label">KTV State</span>
+              <strong id="ktvStatState">idle</strong>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">Uptime</span>
+              <strong id="ktvStatUptime">0s</strong>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">Singing ID</span>
+              <strong id="ktvStatSingingId">-</strong>
+            </div>
+            <div class="stat-box">
+              <span class="stat-label">Scheme</span>
+              <strong id="ktvStatScheme">-</strong>
+            </div>
+          </div>
+          <pre id="ktvLogs" class="log-box"></pre>
         </div>
       </div>
     </section>

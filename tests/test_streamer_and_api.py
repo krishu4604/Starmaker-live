@@ -341,7 +341,7 @@ def test_health_and_optional_basic_auth(tmp_path):
 def test_multi_user_accounts_isolated_media_shared(tmp_path, monkeypatch):
     monkeypatch.setattr("shutil.which", lambda name: "ffmpeg")
     client = StubLiveClient()
-    api_app = create_app(data_dir=str(tmp_path), live_client=client)
+    api_app = create_app(data_dir=str(tmp_path), live_client=client, owner_key="MultiUserOwnerKey_2026!")
 
     tc_a = TestClient(api_app)
     tc_b = TestClient(api_app)
@@ -354,6 +354,8 @@ def test_multi_user_accounts_isolated_media_shared(tmp_path, monkeypatch):
     assert "golive_sid" in tc_a.cookies
     assert "golive_sid" in tc_b.cookies
     assert tc_a.cookies.get("golive_sid") != tc_b.cookies.get("golive_sid")
+    assert tc_a.post("/api/studio/auth/unlock", json={"secret": "MultiUserOwnerKey_2026!"}).status_code == 200
+    assert tc_b.post("/api/studio/auth/unlock", json={"secret": "MultiUserOwnerKey_2026!"}).status_code == 200
 
     # User A logs in, uploads a shared gallery video, and goes live.
     assert (

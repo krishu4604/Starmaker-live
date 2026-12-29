@@ -389,3 +389,39 @@ class LiveClient:
             "creator_peer_info": peer_info,
             "addr_list": addr_list or ["sg-front.starmakerstudios.com:20000"],
         }
+
+    def resolve_ktv_room(self, account: Dict[str, Any], flavor_key: str, room_query: Any) -> Dict[str, Any]:
+        """Resolve a KTV room ID or visible index ID into internal room_id + gateway addr_list."""
+        spec = get_flavor(flavor_key)
+        query = str(room_query or "").strip()
+        if not _NUMERIC_ID_RE.match(query):
+            raise ValueError("Enter a valid numeric KTV room ID.")
+        try:
+            raw = self._signed_request(account, spec, "GET", f"ktv/rooms/{int(query)}", params={"sourceType": 0})
+            data = raw.get("data") if isinstance(raw.get("data"), dict) else {}
+            room = data.get("room") if isinstance(data.get("room"), dict) else data
+            rid = int(room.get("room_id") or room.get("id") or int(query))
+            addrs = [str(a).strip() for a in (data.get("addr_list") or room.get("addr_list") or []) if isinstance(a, str) and a.strip()]
+            gw = data.get("gateway") or room.get("gateway")
+            if isinstance(gw, dict) and gw.get("host") and gw.get("port"):
+                addrs = [f"{gw['host']}:{gw['port']}"] + addrs
+            return {
+                "room_id": rid,
+                "title": clean_unicode(room.get("title") or room.get("room_name") or f"KTV Room {rid}"),
+                "addr_list": addrs or ["sg-front.starmakerstudios.com:20000"],
+            }
+        except LiveApiError:
+            search = self._signed_request(account, spec, "GET", "ktv/search/room", params={"keyword": query, "page": 1})
+            sdata = search.get("data") if isinstance(search.get("data"), dict) else {}
+            rooms = sdata.get("rooms") or sdata.get("list") or sdata.get("items") or []
+            if not rooms:
+                raise LiveApiError(f"KTV room {query} not found.")
+            picked = rooms[0]
+            for cand in rooms:
+                if isinstance(cand, dict) and query in (str(cand.get("room_no") or ""), str(cand.get("visible_id") or ""), str(cand.get("room_id") or "")):
+                    picked = cand
+                    break
+            rid = int(picked.get("room_id") or picked.get("id") or 0)
+            if rid <= 0:
+                raise LiveApiError(f"Could not resolve KTV room ID from '{query}'.")
+            return self.resolve_ktv_room(account, flavor_key, str(rid))
