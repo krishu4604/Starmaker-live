@@ -157,6 +157,7 @@ class KtvRouteManager:
         target_matches = (not resolved_target) or (current_uid == resolved_target)
         status_code = int(singer.get("status") or 0)
         apub = str(singer.get("apub") or "")
+        aply = str(singer.get("aply") or "")
 
         result = {
             "room_id": resolved_room_id,
@@ -173,7 +174,8 @@ class KtvRouteManager:
             "stream_type": int(singer.get("stream_type") or 0),
             "has_apub": bool(apub),
             "apub_scheme": _url_scheme(apub),
-            "has_aply": bool(singer.get("has_aply")),
+            "has_aply": bool(aply),
+            "aply_scheme": _url_scheme(aply),
             "stream_keys": list(singer.get("stream_keys") or []),
             "singer_tags": list(singer.get("singer_tags") or []),
             "response_tags": list(singer.get("response_tags") or []),
@@ -229,6 +231,7 @@ class KtvRouteManager:
             if not push_url or not push_url.startswith(("rtmp://", "rtmps://")):
                 diag = (
                     f"stream_type={verified.get('stream_type', 0)}, "
+                    f"aply_scheme={verified.get('aply_scheme') or 'none'}, "
                     f"rtags={verified.get('response_tags')}, "
                     f"stags={verified.get('singer_tags')}, "
                     f"keys={verified.get('stream_keys')}"

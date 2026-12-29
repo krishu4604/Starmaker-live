@@ -468,10 +468,17 @@
             <label>KTV Room ID (or Index ID)
               <input type="number" id="ktvRoomQuery" placeholder="e.g. 3738917" />
             </label>
-            <label>Room Password (optional)
-              <input type="password" id="ktvRoomPassword" placeholder="Blank if public" />
+            <label>KTV Client Flavor
+              <select id="ktvFlavorSelect">
+                <option value="lite" selected>StarMaker Lite (tvp · darkx match)</option>
+                <option value="org">StarMaker Org (sm 9.25.3)</option>
+                <option value="suaraku">Suaraku (sm_id 9.12.3)</option>
+              </select>
             </label>
           </div>
+          <label>Room Password (optional)
+            <input type="password" id="ktvRoomPassword" placeholder="Blank if public" />
+          </label>
 
           <div class="two-col">
             <label>Target Singer Public SID (optional)

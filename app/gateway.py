@@ -247,16 +247,24 @@ def parse_ktv_singer(raw: bytes, fallback_stream_info: Any = b"") -> Dict[str, A
             try:
                 parsed = _json.loads(raw_json)
                 if isinstance(parsed, dict):
-                    stream_keys = sorted(str(k) for k in parsed.keys())
-                    apub = str(parsed.get("apub") or parsed.get("pub_url") or parsed.get("push_url") or "").strip()
-                    aply = str(parsed.get("aply") or parsed.get("play_url") or "").strip()
-                    if apub or aply:
+                    for k in parsed.keys():
+                        sk = str(k)
+                        if sk not in stream_keys:
+                            stream_keys.append(sk)
+                    cand_pub = str(parsed.get("apub") or parsed.get("pub_url") or parsed.get("push_url") or "").strip()
+                    cand_ply = str(parsed.get("aply") or parsed.get("play_url") or "").strip()
+                    if cand_pub and not apub:
+                        apub = cand_pub
+                    if cand_ply and not aply:
+                        aply = cand_ply
+                    if apub:
                         break
             except Exception:
                 pass
         elif "://" in raw_json and not apub:
             if "apub" in raw_json or raw_json.startswith(("rtmp://", "rtmps://", "kax://", "me://")):
                 apub = raw_json
+    stream_keys.sort()
 
     return {
         "uid": str(uid) if uid > 0 else "",
