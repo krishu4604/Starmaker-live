@@ -555,6 +555,9 @@ function applyStudioScope(auth) {
   if (isLocked) {
     liveBadge.textContent = "LOCKED";
     liveBadge.className = "status-pill";
+  } else if (isLiveFull) {
+    liveBadge.textContent = "LIVE STUDIO";
+    liveBadge.className = "status-pill unlocked";
   } else if (isKtvOnly) {
     liveBadge.textContent = "KTV ROUTE";
     liveBadge.className = "status-pill unlocked";
@@ -813,9 +816,9 @@ document.getElementById("routeOwnerForm").addEventListener("submit", async (e) =
   keyInput.value = "";
   try {
     await api("/api/live-route/auth/owner", { method: "POST", body: JSON.stringify({ owner_key }) });
-    await refreshRouteAuth();
-    await pollRouteStatus();
-    showToast("Owner Live Route Console unlocked.");
+    await refreshStudioAuth();
+    await Promise.all([refreshRouteAuth(), pollStatus(), pollRouteStatus(), pollKtvStatus()]);
+    showToast("Owner Full Studio (Normal Go Live + Live Route + KTV Route) unlocked.");
   } catch (err) {
     showToast(err.message, true);
   }
@@ -828,6 +831,7 @@ document.getElementById("routeRedeemForm").addEventListener("submit", async (e) 
   codeInput.value = "";
   try {
     await api("/api/live-route/auth/redeem", { method: "POST", body: JSON.stringify({ code }) });
+    await refreshStudioAuth();
     await refreshRouteAuth();
     await pollRouteStatus();
     showToast("Access code accepted — Live Route unlocked!");
@@ -853,7 +857,7 @@ document.getElementById("routeRequestForm").addEventListener("submit", async (e)
 document.getElementById("routeRefreshAuthBtn").addEventListener("click", refreshRouteAuth);
 document.getElementById("routeLogoutBtn").addEventListener("click", async () => {
   await api("/api/live-route/auth/logout", { method: "POST" });
-  await refreshRouteAuth();
+  await Promise.all([refreshStudioAuth(), refreshRouteAuth()]);
   showToast("Live Route locked.");
 });
 

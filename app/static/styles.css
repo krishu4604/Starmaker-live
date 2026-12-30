@@ -55,9 +55,10 @@ h3 { margin: 10px 0 6px; font-size: 0.9rem; color: var(--muted); }
 .subtitle { margin: 4px 0 0; color: var(--muted); font-size: clamp(0.8rem, 1.3vw, 0.88rem); }
 
 .mobile-nav {
-  display: none;
+  display: flex;
+  flex-wrap: wrap;
   gap: 8px;
-  margin-bottom: 12px;
+  margin-bottom: 14px;
   position: sticky;
   top: 6px;
   z-index: 20;
@@ -66,6 +67,11 @@ h3 { margin: 10px 0 6px; font-size: 0.9rem; color: var(--muted); }
   background: rgba(11, 16, 32, 0.92);
   backdrop-filter: blur(8px);
   border: 1px solid var(--border);
+}
+.mobile-nav a.nav-accent {
+  border-color: rgba(22, 163, 74, 0.55);
+  background: rgba(22, 163, 74, 0.14);
+  color: #bbf7d0;
 }
 .mobile-nav a {
   flex: 1;
@@ -95,6 +101,7 @@ h3 { margin: 10px 0 6px; font-size: 0.9rem; color: var(--muted); }
 }
 .status-pill.live { background: rgba(22, 163, 74, 0.2); border-color: var(--go); color: #86efac; }
 .status-pill.prepared { background: rgba(245, 158, 11, 0.2); border-color: var(--warn); color: #fde68a; }
+.status-pill.unlocked { background: rgba(79, 124, 255, 0.2); border-color: var(--accent); color: #bfdbfe; }
 
 .grid {
   display: grid;
@@ -368,7 +375,6 @@ input:focus, select:focus { outline: 1px solid var(--accent); border-color: var(
 
 /* Small tablets & phones */
 @media (max-width: 768px) {
-  .mobile-nav { display: flex; flex-wrap: wrap; }
   .grid, .route-gate-grid, .route-grid { grid-template-columns: 1fr; gap: 12px; }
   .panel-monitor { grid-column: auto; }
   input, select { font-size: 16px; min-height: 44px; }

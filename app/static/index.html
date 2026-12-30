@@ -19,11 +19,11 @@
       </div>
     </header>
 
-    <nav class="mobile-nav hidden" id="mobileNav" aria-label="Section jump">
-      <a href="#sec-account" id="navAccount">1. Account</a>
-      <a href="#sec-setup" id="navSetup" class="hidden">2. Broadcast</a>
-      <a href="#sec-monitor" id="navMonitor" class="hidden">3. Monitor</a>
-      <a href="#sec-route" id="navLiveRoute" class="hidden">4. Live Route</a>
+    <nav class="mobile-nav hidden" id="mobileNav" aria-label="Studio navigation">
+      <a href="#sec-account" id="navAccount">1. Account &amp; Flavor</a>
+      <a href="#sec-setup" id="navSetup" class="nav-accent hidden">Normal Go Live (My Account)</a>
+      <a href="#sec-monitor" id="navMonitor" class="hidden">Live Monitor</a>
+      <a href="#sec-route" id="navLiveRoute" class="hidden">Live Route (A → B)</a>
       <a href="#sec-ktv-route" id="navKtvRoute" class="hidden">KTV Route</a>
     </nav>
 
@@ -110,10 +110,13 @@
         <p id="flavorNotes" class="hint"></p>
       </section>
 
-      <!-- Middle Column: Prepare & Start Broadcast -->
+      <!-- Middle Column: Normal Go Live from Selected Account -->
       <section class="panel hidden" id="sec-setup">
         <div class="row-between">
-          <h2>3. Broadcast Setup</h2>
+          <div>
+            <h2>3. Normal Go Live (My Account)</h2>
+            <p class="hint">Broadcast live directly on your selected Account A &amp; flavor above (Org, Lite, or Suaraku).</p>
+          </div>
           <button type="button" class="btn secondary small" id="prepareBtn">Prepare (live/pre)</button>
         </div>
 
