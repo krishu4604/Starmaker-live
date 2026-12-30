@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 ROUTE_COOKIE_NAME = "golive_route_grant"
 OWNER_KEY_MIN_LEN = 8
 KTV_PIN_MIN_LEN = 4
+LIVE_PIN_MIN_LEN = 4
 MAX_PENDING_REQUESTS = 50
 MAX_FAILURES = 5
 FAIL_WINDOW_SEC = 600
@@ -52,7 +53,7 @@ def verify_route_cookie(
     if not cookie_val or cookie_val.count(".") != 4:
         return None
     grant_id, wid, role, exp_str, sig = cookie_val.split(".", 4)
-    if not grant_id or wid != expected_workspace_id or role not in ("owner", "user", "ktv_only"):
+    if not grant_id or wid != expected_workspace_id or role not in ("owner", "user", "ktv_only", "live_only"):
         return None
     try:
         expires_at = int(exp_str)
@@ -241,6 +242,7 @@ class RouteAccessStore:
         workspace_id: str,
         expected_owner_fp: str = "",
         expected_ktv_fp: str = "",
+        expected_live_only_fp: str = "",
     ) -> Optional[Dict[str, Any]]:
         now = time.time()
         with self._lock:
@@ -263,6 +265,12 @@ class RouteAccessStore:
                 if not expected_ktv_fp or not secrets.compare_digest(
                     str(grant.get("owner_key_fp") or ""),
                     expected_ktv_fp,
+                ):
+                    return None
+            elif grant.get("role") == "live_only":
+                if not expected_live_only_fp or not secrets.compare_digest(
+                    str(grant.get("owner_key_fp") or ""),
+                    expected_live_only_fp,
                 ):
                     return None
             return dict(grant)

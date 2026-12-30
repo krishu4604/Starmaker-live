@@ -34,7 +34,7 @@
       <div class="row-between">
         <div>
           <h2>Studio Access Gate <span class="badge lock-badge">LOCKED</span></h2>
-          <p class="hint" id="studioGateHint">Enter your <strong>KTV PIN</strong> (opens KTV Route page only — no Live features) or your <strong>Live Password</strong> (unlocks all Live features + KTV Route).</p>
+          <p class="hint" id="studioGateHint">Enter your <strong>Normal Live PIN</strong> (Normal Go Live only), your <strong>KTV PIN</strong> (KTV Route only), or your <strong>Live Password</strong> (unlocks everything).</p>
         </div>
         <span class="hint">WS: <code id="studioWsTag">-</code></span>
       </div>
@@ -43,8 +43,8 @@
         <div class="gate-card">
           <h3>PIN / Password Unlock</h3>
           <form id="studioUnlockForm" class="stack">
-            <label>KTV PIN or Live Password
-              <input type="password" id="studioSecretInput" placeholder="Enter KTV PIN or Live Password" autocomplete="current-password" required />
+            <label>Normal Live PIN, KTV PIN, or Live Password
+              <input type="password" id="studioSecretInput" placeholder="Enter PIN or Live Password" autocomplete="current-password" required />
             </label>
             <button type="submit" class="btn go">Unlock</button>
           </form>

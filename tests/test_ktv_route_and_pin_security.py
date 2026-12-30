@@ -214,3 +214,75 @@ def test_dual_pin_vs_live_password_isolation_and_ktv_route(tmp_path, monkeypatch
         assert False, "Expected ValueError on non-RTMP scheme"
     except ValueError as err:
         assert "libstari" in str(err)
+
+
+def test_normal_live_pin_isolation(tmp_path, monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: "ffmpeg")
+    client = StubKtvClient()
+
+    # Collision with KTV PIN must fail closed (503).
+    col_ktv = create_app(
+        data_dir=str(tmp_path / "d_ncol"),
+        live_client=client,
+        owner_key="LiveMasterKey_2026!",
+        ktv_pin="7788",
+        normal_live_pin="7788",
+        gateway_factory=FakeKtvGateway,
+    )
+    tc_col = TestClient(col_ktv)
+    tc_col.get("/")
+    assert tc_col.post("/api/studio/auth/unlock", json={"secret": "7788"}).status_code == 503
+
+    app = create_app(
+        data_dir=str(tmp_path / "d_norm"),
+        live_client=client,
+        owner_key="LiveMasterKey_2026!",
+        ktv_pin="4829",
+        normal_live_pin="5931",
+        gateway_factory=FakeKtvGateway,
+    )
+    normal_user = TestClient(app, client=("10.0.0.5", 52001), headers={"x-forwarded-for": "198.51.100.41"})
+    normal_user.get("/")
+
+    assert normal_user.get("/api/live/status").status_code == 403
+    res = normal_user.post("/api/studio/auth/unlock", json={"secret": "5931"})
+    assert res.status_code == 200
+    assert res.json()["scope"] == "live_only"
+
+    st = normal_user.get("/api/studio/auth/state").json()
+    assert st["scope"] == "live_only"
+    assert st["normal_pin_configured"] is True
+
+    # Normal Live API is accessible
+    assert normal_user.get("/api/live/status").status_code == 200
+
+    # Live Route, KTV Route, and Admin remain strictly blocked (403)
+    assert normal_user.get("/api/live-route/status").status_code == 403
+    assert normal_user.post("/api/live-route/verify", json={"uid": "123", "target_uid": "456"}).status_code == 403
+    assert normal_user.get("/api/live-route/admin/overview").status_code == 403
+    assert normal_user.get("/api/ktv-route/status").status_code == 403
+    assert normal_user.post("/api/ktv-route/verify", json={"uid": "123", "room_query": "3738917"}).status_code == 403
+
+    # Restricted overrides & outside paths blocked in live_only mode
+    normal_user.post(
+        "/api/accounts/login",
+        json={"mode": "token", "uid": 844424942338124, "oauth_token": "tokA", "oauth_token_secret": "secA"},
+    )
+    assert (
+        normal_user.post(
+            "/api/live/start",
+            json={"uid": "844424942338124", "flavor": "suaraku", "media_mode": "media_file", "source_path": "/etc/passwd"},
+        ).status_code
+        == 403
+    )
+    assert (
+        normal_user.post(
+            "/api/live/start",
+            json={"uid": "844424942338124", "flavor": "org", "media_mode": "none", "custom_push_url": "rtmp://evil/x"},
+        ).status_code
+        == 403
+    )
+
+    # Logout restores locked state
+    assert normal_user.post("/api/studio/auth/logout").json()["scope"] == "locked"
+    assert normal_user.get("/api/live/status").status_code == 403

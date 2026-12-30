@@ -268,7 +268,7 @@ function applyPrepared(pre) {
 }
 
 async function pollStatus() {
-  if (!state.studioAuth || state.studioAuth.scope !== "live_full") return;
+  if (!state.studioAuth || !["live_full", "live_only"].includes(state.studioAuth.scope)) return;
   try {
     const st = await api("/api/live/status");
     const badge = document.getElementById("liveBadge");
@@ -519,15 +519,17 @@ function applyStudioScope(auth) {
   const scope = auth.scope || "locked";
   const isLocked = scope === "locked";
   const isKtvOnly = scope === "ktv_only";
+  const isLiveOnly = scope === "live_only";
   const isLiveFull = scope === "live_full";
   const isLiveRouteOnly = scope === "live_route";
+  const canNormalLive = isLiveFull || isLiveOnly;
 
   document.getElementById("studioWsTag").textContent = auth.workspace_tag || "-";
   const hint = document.getElementById("studioGateHint");
-  if (auth.ktv_pin_collision) {
-    hint.textContent = "Server misconfigured: GOLIVE_KTV_PIN and GOLIVE_OWNER_KEY must be different.";
-  } else if (!auth.ktv_pin_configured && !auth.owner_configured) {
-    hint.innerHTML = "Configure <code>GOLIVE_KTV_PIN</code> (KTV only) and <code>GOLIVE_OWNER_KEY</code> (Live Password) on the server.";
+  if (auth.pin_collision || auth.ktv_pin_collision || auth.normal_pin_collision) {
+    hint.textContent = "Server misconfigured: GOLIVE_OWNER_KEY, GOLIVE_NORMAL_PIN, and GOLIVE_KTV_PIN must all be distinct.";
+  } else if (!auth.ktv_pin_configured && !auth.normal_pin_configured && !auth.owner_configured) {
+    hint.innerHTML = "Configure <code>GOLIVE_NORMAL_PIN</code> (Normal Live), <code>GOLIVE_KTV_PIN</code> (KTV), and <code>GOLIVE_OWNER_KEY</code> (Owner) on the server.";
   }
 
   document.getElementById("studioGatePanel").classList.toggle("hidden", !isLocked);
@@ -535,18 +537,18 @@ function applyStudioScope(auth) {
   document.getElementById("mobileNav").classList.toggle("hidden", isLocked);
   document.getElementById("studioMainGrid").classList.toggle("hidden", isLocked);
 
-  document.getElementById("sec-setup").classList.toggle("hidden", !isLiveFull);
-  document.getElementById("sec-monitor").classList.toggle("hidden", !isLiveFull);
+  document.getElementById("sec-setup").classList.toggle("hidden", !canNormalLive);
+  document.getElementById("sec-monitor").classList.toggle("hidden", !canNormalLive);
   document.getElementById("sec-route").classList.toggle("hidden", !(isLiveFull || isLiveRouteOnly));
   document.getElementById("sec-ktv-route").classList.toggle("hidden", !(isKtvOnly || isLiveFull));
 
-  document.getElementById("navSetup").classList.toggle("hidden", !isLiveFull);
-  document.getElementById("navMonitor").classList.toggle("hidden", !isLiveFull);
+  document.getElementById("navSetup").classList.toggle("hidden", !canNormalLive);
+  document.getElementById("navMonitor").classList.toggle("hidden", !canNormalLive);
   document.getElementById("navLiveRoute").classList.toggle("hidden", !(isLiveFull || isLiveRouteOnly));
   document.getElementById("navKtvRoute").classList.toggle("hidden", !(isKtvOnly || isLiveFull));
 
   const mainGrid = document.getElementById("studioMainGrid");
-  mainGrid.style.gridTemplateColumns = isLiveFull ? "" : "minmax(0, 1fr)";
+  mainGrid.style.gridTemplateColumns = canNormalLive ? "" : "minmax(0, 1fr)";
 
   const ktvBadge = document.getElementById("ktvModeBadge");
   if (ktvBadge) ktvBadge.textContent = isKtvOnly ? "KTV PIN ONLY (NO LIVE)" : "KTV + LIVE OWNER";
@@ -557,6 +559,9 @@ function applyStudioScope(auth) {
     liveBadge.className = "status-pill";
   } else if (isLiveFull) {
     liveBadge.textContent = "LIVE STUDIO";
+    liveBadge.className = "status-pill unlocked";
+  } else if (isLiveOnly) {
+    liveBadge.textContent = "NORMAL LIVE";
     liveBadge.className = "status-pill unlocked";
   } else if (isKtvOnly) {
     liveBadge.textContent = "KTV ROUTE";
@@ -966,7 +971,13 @@ document.getElementById("studioUnlockForm").addEventListener("submit", async (e)
     });
     await refreshStudioAuth();
     await Promise.all([refreshRouteAuth(), pollStatus(), pollRouteStatus(), pollKtvStatus()]);
-    showToast(res.scope === "ktv_only" ? "KTV PIN accepted — KTV Route unlocked." : "Live Password accepted — Full Live Studio unlocked.");
+    const msg =
+      res.scope === "ktv_only"
+        ? "KTV PIN accepted — KTV Route unlocked."
+        : res.scope === "live_only"
+          ? "Normal Live PIN accepted — Normal Go Live unlocked."
+          : "Live Password accepted — Full Live Studio unlocked.";
+    showToast(msg);
   } catch (err) {
     showToast(err.message, true);
   }

@@ -29,6 +29,7 @@ from .live_route import LiveRouteManager
 from .route_acl import (
     BruteForceLimiter,
     KTV_PIN_MIN_LEN,
+    LIVE_PIN_MIN_LEN,
     OWNER_KEY_MIN_LEN,
     ROUTE_COOKIE_NAME,
     RouteAccessStore,
@@ -251,6 +252,7 @@ def create_app(
     live_client_factory=None,
     owner_key: Optional[str] = None,
     ktv_pin: Optional[str] = None,
+    normal_live_pin: Optional[str] = None,
     route_manager: Optional[LiveRouteManager] = None,
     ktv_manager: Optional[KtvRouteManager] = None,
     gateway_factory=None,
@@ -269,10 +271,21 @@ def create_app(
     owner_configured = len(raw_owner_key) >= OWNER_KEY_MIN_LEN
     expected_owner_fp = owner_key_fingerprint(secret_bytes, raw_owner_key) if owner_configured else ""
     raw_ktv_pin = (os.environ.get("GOLIVE_KTV_PIN", "") if ktv_pin is None else ktv_pin).strip()
-    ktv_collides = owner_configured and bool(raw_ktv_pin) and secrets.compare_digest(raw_ktv_pin, raw_owner_key)
+    raw_normal_pin = (os.environ.get("GOLIVE_NORMAL_PIN", "") if normal_live_pin is None else normal_live_pin).strip()
+    ktv_collides = bool(raw_ktv_pin) and (
+        (owner_configured and secrets.compare_digest(raw_ktv_pin, raw_owner_key))
+        or (bool(raw_normal_pin) and secrets.compare_digest(raw_ktv_pin, raw_normal_pin))
+    )
+    normal_collides = bool(raw_normal_pin) and (
+        (owner_configured and secrets.compare_digest(raw_normal_pin, raw_owner_key))
+        or (bool(raw_ktv_pin) and secrets.compare_digest(raw_normal_pin, raw_ktv_pin))
+    )
+    pin_collision = ktv_collides or normal_collides
     ktv_pin_configured = len(raw_ktv_pin) >= KTV_PIN_MIN_LEN and not ktv_collides
+    normal_pin_configured = len(raw_normal_pin) >= LIVE_PIN_MIN_LEN and not normal_collides
     expected_ktv_fp = owner_key_fingerprint(secret_bytes, f"ktv:{raw_ktv_pin}") if ktv_pin_configured else ""
-    studio_gate_active = multi_user or owner_configured or bool(raw_ktv_pin)
+    expected_normal_fp = owner_key_fingerprint(secret_bytes, f"live_only:{raw_normal_pin}") if normal_pin_configured else ""
+    studio_gate_active = multi_user or owner_configured or bool(raw_ktv_pin) or bool(raw_normal_pin)
     route_acl = RouteAccessStore(os.path.join(resolved_data_dir, "route_acl.json"))
     route_limiter = BruteForceLimiter()
     request_limiter = BruteForceLimiter(max_failures=3, window_sec=600, lockout_sec=300)
@@ -534,8 +547,16 @@ def create_app(
     @app.post("/api/live/start")
     def live_start(request: Request, body: StartLiveRequest):
         ctx = _ctx(request)
-        _require_live_access(request, ctx)
+        grant = _require_live_access(request, ctx)
         acc = _require_account(ctx, body.uid)
+        src_path, aud_path, kax_url, custom_push = _validate_normal_live_media(
+            body.media_mode,
+            body.source_path,
+            body.audio_path,
+            body.kax_play_url,
+            body.custom_push_url,
+            grant,
+        )
         try:
             status = ctx.manager.start(
                 account=acc,
@@ -550,12 +571,12 @@ def create_app(
                 channel_type=body.channel_type,
                 bg_mix_mode=body.bg_mix_mode,
                 media_mode=body.media_mode,
-                source_path=body.source_path,
-                audio_path=body.audio_path,
+                source_path=src_path,
+                audio_path=aud_path,
                 connect_gateway=body.connect_gateway,
                 live_id=body.live_id,
-                kax_play_url=body.kax_play_url,
-                custom_push_url=body.custom_push_url,
+                kax_play_url=kax_url,
+                custom_push_url=custom_push,
             )
             return {"success": True, "status": status}
         except (LiveApiError, ValueError) as exc:
@@ -643,6 +664,7 @@ def create_app(
                 ctx.workspace_id,
                 expected_owner_fp=expected_owner_fp,
                 expected_ktv_fp=expected_ktv_fp,
+                expected_live_only_fp=expected_normal_fp,
             )
             if grant:
                 return grant, False
@@ -657,6 +679,8 @@ def create_app(
         role = grant.get("role")
         if role == "owner":
             return "live_full"
+        if role == "live_only":
+            return "live_only"
         if role == "ktv_only":
             return "ktv_only"
         if role == "user":
@@ -669,10 +693,10 @@ def create_app(
         if request.method.upper() != "GET":
             _verify_same_origin(request)
         grant, _ = _resolve_route_grant(request, ctx)
-        if not grant or grant.get("role") != "owner":
+        if not grant or grant.get("role") not in ("owner", "live_only"):
             raise HTTPException(
                 status_code=403,
-                detail="Live Studio locked. Enter the Live Password to access Live features.",
+                detail="Normal Live locked. Enter the Normal Live PIN or Live Password to access Normal Go Live.",
             )
         return grant
 
@@ -730,6 +754,43 @@ def create_app(
             ctx_item.route_manager.stop(reason=reason)
             ctx_item.ktv_manager.stop(reason=reason)
 
+    def _resolve_uploaded_media_file(raw_p: str, error_detail: str) -> str:
+        candidate = os.path.realpath(raw_p if os.path.isabs(raw_p) else os.path.join(resolved_media_dir, os.path.basename(raw_p)))
+        try:
+            common = os.path.commonpath([resolved_media_dir, candidate])
+        except ValueError:
+            common = ""
+        if common != resolved_media_dir or not os.path.isfile(candidate):
+            raise HTTPException(status_code=403, detail=error_detail)
+        return candidate
+
+    def _validate_normal_live_media(
+        media_mode: str,
+        source_path: str,
+        audio_path: str,
+        kax_play_url: str,
+        custom_push_url: str,
+        grant: Optional[Dict[str, Any]],
+    ) -> tuple[str, str, str, str]:
+        mode = (media_mode or "none").strip().lower()
+        clean_src = str(source_path or "").strip()
+        clean_aud = str(audio_path or "").strip()
+        clean_kax = str(kax_play_url or "").strip()
+        clean_custom = str(custom_push_url or "").strip()
+        is_owner = (grant is None) or (grant.get("role") == "owner")
+        if not is_owner and (clean_kax or clean_custom):
+            raise HTTPException(status_code=403, detail="Custom stream URL overrides are restricted to the Owner.")
+        if mode == "stream_url":
+            low = clean_src.lower()
+            if not low.startswith(("http://", "https://", "rtmp://", "rtmps://")):
+                raise HTTPException(status_code=400, detail="Stream URL must start with http://, https://, rtmp://, or rtmps://")
+            return clean_src, "", clean_kax, clean_custom
+        if mode in ("media_file", "image_audio") and not is_owner:
+            resolved_src = _resolve_uploaded_media_file(clean_src, "Normal Live PIN sessions may only use uploaded gallery files for source_path.") if clean_src else ""
+            resolved_aud = _resolve_uploaded_media_file(clean_aud, "Normal Live PIN sessions may only use uploaded gallery files for audio_path.") if clean_aud else ""
+            return resolved_src, resolved_aud, clean_kax, clean_custom
+        return clean_src, clean_aud, clean_kax, clean_custom
+
     def _validate_route_media(
         media_mode: str,
         source_path: str,
@@ -749,20 +810,9 @@ def create_app(
                 raise HTTPException(status_code=400, detail="Stream URL must start with http://, https://, rtmp://, or rtmps://")
             return clean_src, "", clean_custom
         if mode in ("media_file", "image_audio") and grant.get("role") != "owner":
-            resolved_paths = []
-            for label, raw_p in (("source_path", clean_src), ("audio_path", clean_aud)):
-                if not raw_p:
-                    resolved_paths.append("")
-                    continue
-                candidate = os.path.realpath(raw_p if os.path.isabs(raw_p) else os.path.join(resolved_media_dir, os.path.basename(raw_p)))
-                try:
-                    common = os.path.commonpath([resolved_media_dir, candidate])
-                except ValueError:
-                    common = ""
-                if common != resolved_media_dir or not os.path.isfile(candidate):
-                    raise HTTPException(status_code=403, detail=f"Permitted users may only select uploaded gallery files for {label}.")
-                resolved_paths.append(candidate)
-            return resolved_paths[0], resolved_paths[1], clean_custom
+            resolved_src = _resolve_uploaded_media_file(clean_src, "Permitted users may only select uploaded gallery files for source_path.") if clean_src else ""
+            resolved_aud = _resolve_uploaded_media_file(clean_aud, "Permitted users may only select uploaded gallery files for audio_path.") if clean_aud else ""
+            return resolved_src, resolved_aud, clean_custom
         return clean_src, clean_aud, clean_custom
 
     @app.get("/api/live-route/auth/state")
@@ -1022,8 +1072,11 @@ def create_app(
             "scope": scope,
             "role": grant["role"] if grant else None,
             "ktv_pin_configured": ktv_pin_configured,
+            "normal_pin_configured": normal_pin_configured,
             "owner_configured": owner_configured,
             "ktv_pin_collision": ktv_collides,
+            "normal_pin_collision": normal_collides,
+            "pin_collision": pin_collision,
             "gate_active": studio_gate_active,
             "workspace_tag": workspace_tag(secret_bytes, ctx.workspace_id),
             "expires_at": int(grant.get("expires_at") or 0) if grant else 0,
@@ -1033,13 +1086,13 @@ def create_app(
     def studio_auth_unlock(request: Request, response: Response, body: StudioUnlockRequest):
         _verify_same_origin(request)
         ctx = _ctx(request)
-        if ktv_collides:
+        if pin_collision:
             raise HTTPException(
                 status_code=503,
-                detail="Server misconfigured: GOLIVE_KTV_PIN and GOLIVE_OWNER_KEY must not match.",
+                detail="Server misconfigured: GOLIVE_OWNER_KEY, GOLIVE_KTV_PIN, and GOLIVE_NORMAL_PIN must all be distinct.",
             )
         mode = (body.mode or "auto").strip().lower()
-        if mode not in ("auto", "ktv_pin", "live_password"):
+        if mode not in ("auto", "ktv_pin", "live_pin", "live_password"):
             raise HTTPException(status_code=400, detail="Invalid unlock mode.")
 
         keys = _limiter_keys(request, ctx.workspace_id, "studio_unlock")
@@ -1055,23 +1108,30 @@ def create_app(
 
         if mode == "ktv_pin" and not ktv_pin_configured:
             raise HTTPException(status_code=503, detail="KTV PIN is not configured (set GOLIVE_KTV_PIN >= 4 chars).")
+        if mode == "live_pin" and not normal_pin_configured:
+            raise HTTPException(status_code=503, detail="Normal Live PIN is not configured (set GOLIVE_NORMAL_PIN >= 4 chars).")
         if mode == "live_password" and not owner_configured:
             raise HTTPException(status_code=503, detail="Live Password is not configured (set GOLIVE_OWNER_KEY >= 8 chars).")
-        if mode == "auto" and not ktv_pin_configured and not owner_configured:
+        if mode == "auto" and not ktv_pin_configured and not normal_pin_configured and not owner_configured:
             raise HTTPException(
                 status_code=503,
-                detail="Neither GOLIVE_KTV_PIN nor GOLIVE_OWNER_KEY is configured on this server.",
+                detail="No unlock key configured on this server (set GOLIVE_OWNER_KEY, GOLIVE_NORMAL_PIN, or GOLIVE_KTV_PIN).",
             )
 
         matched_owner = owner_configured and secrets.compare_digest(submitted, raw_owner_key)
         matched_ktv = ktv_pin_configured and secrets.compare_digest(submitted, raw_ktv_pin)
+        matched_normal = normal_pin_configured and secrets.compare_digest(submitted, raw_normal_pin)
 
         if mode == "live_password" and matched_owner:
             chosen_role = "owner"
+        elif mode == "live_pin" and matched_normal:
+            chosen_role = "live_only"
         elif mode == "ktv_pin" and matched_ktv:
             chosen_role = "ktv_only"
         elif mode == "auto" and matched_owner:
             chosen_role = "owner"
+        elif mode == "auto" and matched_normal:
+            chosen_role = "live_only"
         elif mode == "auto" and matched_ktv:
             chosen_role = "ktv_only"
         else:
@@ -1089,6 +1149,17 @@ def create_app(
                 owner_key_fp=expected_owner_fp,
             )
             scope = "live_full"
+        elif chosen_role == "live_only":
+            ctx.ktv_manager.stop(reason="Switched to Normal Live PIN session")
+            ctx.route_manager.stop(reason="Switched to Normal Live PIN session")
+            grant = route_acl.create_grant(
+                workspace_id=ctx.workspace_id,
+                role="live_only",
+                label="Normal Live PIN Session",
+                ttl_seconds=12 * 3600,
+                owner_key_fp=expected_normal_fp,
+            )
+            scope = "live_only"
         else:
             ctx.manager.stop()
             ctx.route_manager.stop(reason="Switched to KTV PIN session")
